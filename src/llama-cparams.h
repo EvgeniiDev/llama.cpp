@@ -64,6 +64,8 @@ struct llama_cparams {
 
     size_t moe_cache_size;
     float  moe_cache_cpu_share;
+    int32_t moe_cache_read_ahead;
+    bool   moe_cache_lend;
 
     std::string kv_offload_dir; // K/V of the sparse attention layers in a mapped file in this dir, empty = off
 
