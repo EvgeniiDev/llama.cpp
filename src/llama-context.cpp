@@ -417,6 +417,7 @@ llama_context::llama_context(
     cparams.moe_cache_cpu_share = params.moe_cache_cpu_share;
     cparams.moe_cache_read_ahead  = params.moe_cache_read_ahead;
     cparams.moe_cache_lend        = params.moe_cache_lend;
+    cparams.moe_cache_warmup      = params.moe_cache_warmup;
 
     if (params.kv_offload_dir != nullptr && params.kv_offload_dir[0] != '\0') {
 #if !defined(__linux__) && !defined(__APPLE__)
@@ -1187,7 +1188,8 @@ void llama_context::sched_reserve() {
     }
 
     // fill the MoE cache after borrowing, before the first graph; no_alloc probes skip it
-    if (sched_created && !sched_child && moe_cache && memory &&
+    // a lending cache has no banks yet (bound below), and the first large batch would empty it
+    if (cparams.moe_cache_warmup && !lend && sched_created && !sched_child && moe_cache && memory &&
             cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && !cparams.training && !model.no_alloc()) {
         moe_cache->warmup();
     }
@@ -5078,6 +5080,7 @@ llama_context_params llama_context_default_params() {
         /*.moe_cache_cpu_share         =*/ 0.0f,
         /*.moe_cache_read_ahead        =*/ 0,
         /*.moe_cache_lend              =*/ false,
+        /*.moe_cache_warmup            =*/ true,
         /*.kv_offload_dir              =*/ nullptr,
         /*.abort_callback              =*/ nullptr,
         /*.abort_callback_data         =*/ nullptr,

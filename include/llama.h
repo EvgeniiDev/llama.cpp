@@ -411,6 +411,7 @@ extern "C" {
         float  moe_cache_cpu_share; // share of the MoE cache misses computed on the CPU instead of uploaded, 0 = all uploaded [EXPERIMENTAL]
         int32_t moe_cache_read_ahead;  // experts per token of the next cached layer predicted from this layer's input and filled ahead where the host writes the cache in place, 0 = none [EXPERIMENTAL]
         bool   moe_cache_lend;      // the MoE cache lives in the compute buffer past what small batches use, and large batches take it; where the host writes that memory in place [EXPERIMENTAL]
+        bool   moe_cache_warmup;    // fill the MoE cache with whole layers when the context is created, false = it starts empty, for a caller that fills it (llama_moe_cache_warm) or whose experts are not readable yet [EXPERIMENTAL]
 
         // directory for a file that holds the K/V of the sparse attention layers, mapped to host memory, nullptr = off
         // Linux and macOS only [EXPERIMENTAL]
