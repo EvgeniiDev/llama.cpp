@@ -216,6 +216,22 @@ llama_memory_recurrent * llama_memory_hybrid::get_mem_recr() const {
     return mem_recr.get();
 }
 
+void llama_memory_hybrid::set_tree_spec(int32_t n_nodes, const int32_t * parents) {
+    mem_attn->set_tree_spec(n_nodes, parents);
+    mem_recr->set_tree_spec(n_nodes, parents);
+}
+
+void llama_memory_hybrid::clear_tree_spec() {
+    mem_attn->clear_tree_spec();
+    mem_recr->clear_tree_spec();
+}
+
+bool llama_memory_hybrid::commit_tree_path(int32_t n_keep, const int32_t * keep_node_ids) {
+    const bool ok_attn = mem_attn->commit_tree_path(n_keep, keep_node_ids);
+    const bool ok_recr = mem_recr->commit_tree_path(n_keep, keep_node_ids);
+    return ok_attn && ok_recr;
+}
+
 llama_memory_hybrid_context::llama_memory_hybrid_context(llama_memory_status status) : status(status) {}
 
 llama_memory_hybrid_context::llama_memory_hybrid_context(llama_memory_hybrid * mem) :

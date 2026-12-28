@@ -81,6 +81,20 @@ public:
     // deferred commit: keep one state plane plus the inputs of the last ubatch, replay the accepted part in the next ubatch
     bool rs_replay = false;
 
+    // Tree speculation support (seq_id == 0)
+    int32_t   tree_n_active = 0;
+    llama_pos last_tree_pos0 = -1;
+    int32_t   last_tree_n = 0;
+    bool      rs_rep_indirect = false;
+    int32_t   rs_rep_n_keep = 0;
+    int32_t   rs_rep_ids[16] = {};
+    bool      cur_rs_rep_indirect = false;
+    int32_t   cur_rs_rep_ids[16] = {};
+
+    void set_tree_spec(int32_t n_nodes, const int32_t * parents);
+    void clear_tree_spec();
+    bool commit_tree_path(int32_t n_keep, const int32_t * keep_node_ids);
+
     void set_rs_idx(llama_seq_id seq_id, uint32_t idx);
 
     // computed before each graph build
@@ -206,6 +220,8 @@ public:
     bool     get_rs_replay() const;
     bool     get_rs_snapshots() const; // rollback keeps per-seq snapshots: the states are never in place
     uint32_t get_rs_rep(int i) const; // pending tokens replayed by ubatch seq i
+    bool     get_rs_rep_indirect(int i) const; // true if pending replay uses indirect tree node indices
+    int32_t  get_rs_rep_id(int i, int t) const; // winning tree node index t for seq i
 
 private:
     const llama_memory_status status;

@@ -1,0 +1,69 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_shader_16bit_storage : require
+
+layout(local_size_x = 128) in;
+
+layout(binding = 0) readonly buffer B { B_TYPE data_b[]; };
+layout(binding = 1) writeonly buffer Q { int8_t data_q8[]; };
+layout(binding = 2) writeonly buffer DS { float data_ds[]; };
+
+layout(push_constant) uniform PC {
+    uint K;
+    uint N;
+    uint b_row_stride;
+    uint nbpr;
+} pc;
+
+shared float sh_max[8];
+shared int   sh_sum[8];
+
+void main() {
+    const uint ib  = gl_WorkGroupID.x;
+    const uint col = gl_WorkGroupID.y;
+    const uint tid = gl_LocalInvocationID.x;
+    if (ib >= pc.nbpr || col >= pc.N) {
+        return;
+    }
+
+    const uint sg = gl_SubgroupID;
+    const uint num_sg = gl_NumSubgroups;
+    const uint k = (ib << 7u) + tid;
+
+    const float v = float(data_b[col * pc.b_row_stride + k]);
+    float sg_m = subgroupMax(abs(v));
+    if (subgroupElect()) {
+        sh_max[sg] = sg_m;
+    }
+    barrier();
+
+    float amax = 0.0;
+    for (uint i = 0; i < num_sg; ++i) {
+        amax = max(amax, sh_max[i]);
+    }
+
+    const float d = (amax > 0.0) ? (amax / 127.0) : 0.0;
+    const float inv_d = (amax > 0.0) ? (127.0 / amax) : 0.0;
+    const int q = (amax > 0.0) ? clamp(int(roundEven(v * inv_d)), -127, 127) : 0;
+
+    data_q8[col * pc.K + k] = int8_t(q);
+
+    int sg_s = subgroupAdd(q);
+    if (subgroupElect()) {
+        sh_sum[sg] = sg_s;
+    }
+    barrier();
+
+    if (tid == 0u) {
+        int s = 0;
+        for (uint i = 0; i < num_sg; ++i) {
+            s += sh_sum[i];
+        }
+        data_ds[col * pc.nbpr + ib] = d;
+        data_ds[pc.N * pc.nbpr + col * pc.nbpr + ib] = float(s);
+    }
+}

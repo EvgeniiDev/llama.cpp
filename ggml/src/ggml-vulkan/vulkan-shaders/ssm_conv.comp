@@ -21,10 +21,21 @@ layout(push_constant) uniform PushConstants {
     uint nb11;
     uint dst_nb0; uint dst_nb1; uint dst_nb2;
     uint nc; uint ncs; uint nr; uint n_t; uint n_s;
+    uint tree_n; uint tree_p0; uint tree_p1; uint tree_p2; uint tree_p3;
 #ifdef EPILOGUE
     uint epilogue_offs[EPILOGUE_NUM_SLOTS];
 #endif
 };
+
+int ssm_get_parent(uint t) {
+    uint w;
+    uint word = t >> 2u;
+    if (word == 0u) w = tree_p0;
+    else if (word == 1u) w = tree_p1;
+    else if (word == 2u) w = tree_p2;
+    else w = tree_p3;
+    return bitfieldExtract(int(w), int((t & 3u) * 8u), 8);
+}
 
 // The store hook for generated epilogues (see store_hook.glsl). Without one, the shader stores directly.
 #ifdef EPILOGUE
@@ -46,14 +57,35 @@ void main() {
 
     float sum = 0.0;
 
-    if (nc == 4) {
-        sum = dot(
-            vec4(src0[src0_base], src0[src0_base + 1], src0[src0_base + 2], src0[src0_base + 3]),
-            vec4(src1[src1_base], src1[src1_base + 1], src1[src1_base + 2], src1[src1_base + 3])
-        );
+    if (tree_n == 0u) {
+        if (nc == 4) {
+            sum = dot(
+                vec4(src0[src0_base], src0[src0_base + 1], src0[src0_base + 2], src0[src0_base + 3]),
+                vec4(src1[src1_base], src1[src1_base + 1], src1[src1_base + 2], src1[src1_base + 3])
+            );
+        } else {
+            [[unroll]] for (uint i0 = 0; i0 < nc; i0++) {
+                sum += src0[src0_base + i0] * src1[src1_base + i0];
+            }
+        }
     } else {
-        [[unroll]] for (uint i0 = 0; i0 < nc; i0++) {
-            sum += src0[src0_base + i0] * src1[src1_base + i0];
+        const uint src0_row_base = i3 * (nb02 / 4) + i1 * (nb01 / 4);
+        const int hist_len = int(nc) - 1;
+        sum = src0[src0_row_base + uint(hist_len) + i2] * src1[src1_base + uint(hist_len)];
+        int cur = int(i2);
+        int hist_step = hist_len;
+        for (int k = hist_len - 1; k >= 0; k--) {
+            if (cur >= 0) {
+                cur = ssm_get_parent(uint(cur));
+            }
+            uint col;
+            if (cur >= 0) {
+                col = uint(hist_len + cur);
+            } else {
+                hist_step--;
+                col = uint(hist_step);
+            }
+            sum += src0[src0_row_base + col] * src1[src1_base + uint(k)];
         }
     }
 

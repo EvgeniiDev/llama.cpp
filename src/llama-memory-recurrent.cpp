@@ -190,6 +190,13 @@ void llama_memory_recurrent::clear(bool data) {
     head = 0;
     used = 0;
 
+    tree_n_active = 0;
+    last_tree_pos0 = -1;
+    last_tree_n = 0;
+    rs_rep_indirect = false;
+    rs_rep_n_keep = 0;
+    cur_rs_rep_indirect = false;
+
     if (data) {
         for (auto & [_, buf] : ctxs_bufs) {
             ggml_backend_buffer_clear(buf.get(), 0);
@@ -250,6 +257,10 @@ bool llama_memory_recurrent::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos
                         // the next ubatch replays only the kept pending tokens
                         cell.rs_pend -= rollback;
                         cell.rs_max = 0;
+                        if (seq_id == 0 && cell.rs_pend == 0) {
+                            rs_rep_indirect = false;
+                            rs_rep_n_keep = 0;
+                        }
                     } else {
                         set_rs_idx(seq_id, (uint32_t) rollback);
                     }
@@ -261,6 +272,11 @@ bool llama_memory_recurrent::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos
             // invalidate tails which will be cleared
             if (p0 <= cell.pos && cell.pos < p1) {
                 tail_id = -1;
+                if (seq_id == 0) {
+                    rs_rep_indirect = false;
+                    rs_rep_n_keep = 0;
+                    last_tree_n = 0;
+                }
             }
         }
     } else {
@@ -536,6 +552,15 @@ bool llama_memory_recurrent::prepare(const std::vector<llama_ubatch> & ubatches)
     auto org_cells = cells;
     auto org_used = used;
     auto org_head = head;
+    const bool      org_rs_rep_indirect     = rs_rep_indirect;
+    const int32_t   org_rs_rep_n_keep       = rs_rep_n_keep;
+    const bool      org_cur_rs_rep_indirect = cur_rs_rep_indirect;
+    int32_t         org_cur_rs_rep_ids[16];
+    for (int32_t t = 0; t < 16; ++t) {
+        org_cur_rs_rep_ids[t] = cur_rs_rep_ids[t];
+    }
+    const int32_t   org_last_tree_n         = last_tree_n;
+    const llama_pos org_last_tree_pos0      = last_tree_pos0;
 
     bool success = true;
 
@@ -550,6 +575,14 @@ bool llama_memory_recurrent::prepare(const std::vector<llama_ubatch> & ubatches)
     cells = std::move(org_cells);
     used = org_used;
     head = org_head;
+    rs_rep_indirect     = org_rs_rep_indirect;
+    rs_rep_n_keep       = org_rs_rep_n_keep;
+    cur_rs_rep_indirect = org_cur_rs_rep_indirect;
+    for (int32_t t = 0; t < 16; ++t) {
+        cur_rs_rep_ids[t] = org_cur_rs_rep_ids[t];
+    }
+    last_tree_n         = org_last_tree_n;
+    last_tree_pos0      = org_last_tree_pos0;
 
     return success;
 }
@@ -715,7 +748,8 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch) {
         const int32_t cell_id = s + min;
         auto & cell = cells[cell_id];
 
-        if (ubatch.n_pos == 1 && cell.pos >= 0 && last_pos != cell.pos + (llama_pos) n_seq_tokens) {
+        if (ubatch.n_pos == 1 && cell.pos >= 0 && last_pos != cell.pos + (llama_pos) n_seq_tokens &&
+                !(tree_n_active >= 2 && n_seqs == 1 && n_seq_tokens == (uint32_t) tree_n_active)) {
             // What should happen when the pos backtracks or skips a value?
             // Clearing the state mid-batch would require special-casing which isn't done.
             LLAMA_LOG_WARN("%s: non-consecutive token position %d after %d for sequence %d with %u new tokens\n",
@@ -727,6 +761,22 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch) {
             // replay what the last ubatch left pending, then keep this ubatch pending if it can be rolled back
             cell.rs_rep  = cell.src >= 0 ? cell.rs_pend : 0;
             cell.rs_pend = cell.rs_max > 0 ? n_seq_tokens : 0;
+            if (s == 0 && ubatch.seq_id[i][0] == 0) {
+                if (cell.src >= 0 && rs_rep_indirect && cell.rs_rep > 0) {
+                    cur_rs_rep_indirect = true;
+                    for (int32_t t = 0; t < 16; ++t) {
+                        cur_rs_rep_ids[t] = rs_rep_ids[t];
+                    }
+                } else {
+                    cur_rs_rep_indirect = false;
+                }
+                rs_rep_indirect = false;
+                rs_rep_n_keep = 0;
+            }
+        }
+        if (tree_n_active >= 2 && n_seqs == 1 && s == 0 && n_seq_tokens == (uint32_t) tree_n_active) {
+            last_tree_n    = tree_n_active;
+            last_tree_pos0 = ubatch.pos[0];
         }
         cell.seq_id.clear();
         for (int32_t j = 0; j < ubatch.n_seq_id[i]; ++j) {
@@ -1522,6 +1572,53 @@ bool llama_memory_recurrent_context::get_rs_snapshots() const {
 
 uint32_t llama_memory_recurrent_context::get_rs_rep(int i) const {
     return is_full ? 0 : mem->cells[i + mem->head].rs_rep;
+}
+
+bool llama_memory_recurrent_context::get_rs_rep_indirect(int i) const {
+    return !is_full && i == 0 && mem->cur_rs_rep_indirect;
+}
+
+int32_t llama_memory_recurrent_context::get_rs_rep_id(int i, int t) const {
+    if (is_full || i != 0 || t < 0 || t >= 16) {
+        return -1;
+    }
+    return mem->cur_rs_rep_ids[t];
+}
+
+void llama_memory_recurrent::set_tree_spec(int32_t n_nodes, const int32_t * parents) {
+    GGML_UNUSED(parents);
+    tree_n_active = (n_nodes >= 2 && n_nodes <= 16) ? n_nodes : 0;
+}
+
+void llama_memory_recurrent::clear_tree_spec() {
+    tree_n_active = 0;
+}
+
+bool llama_memory_recurrent::commit_tree_path(int32_t n_keep, const int32_t * keep_node_ids) {
+    if (!rs_replay || last_tree_n < 2 || n_keep <= 0 || n_keep > last_tree_n || keep_node_ids == nullptr) {
+        last_tree_n = 0;
+        return false;
+    }
+    const int32_t tail_id = cells[0].tail;
+    if (tail_id < 0) {
+        last_tree_n = 0;
+        return false;
+    }
+    auto & cell = cells[tail_id];
+    cell.rs_pend = (uint32_t) n_keep;
+    cell.rs_max  = (uint32_t) (n_keep - 1);
+    cell.pos     = last_tree_pos0 + n_keep - 1;
+
+    rs_rep_indirect = true;
+    rs_rep_n_keep   = n_keep;
+    for (int32_t t = 0; t < n_keep; ++t) {
+        rs_rep_ids[t] = keep_node_ids[t];
+    }
+    for (int32_t t = n_keep; t < 16; ++t) {
+        rs_rep_ids[t] = -1;
+    }
+    last_tree_n = 0;
+    return true;
 }
 
 int32_t llama_memory_recurrent_context::s_copy(int i) const {

@@ -49,6 +49,13 @@ struct vk_mat_mat_stream_k_fixup_push_constants {
 
 static_assert(sizeof(vk_mat_mat_push_constants) <= 128);
 
+struct vk_rp2_push_constants {
+    uint32_t a; // M (or K for quantize)
+    uint32_t b; // N
+    uint32_t c; // K (or b_row_stride for quantize)
+    uint32_t d; // pad (or nbpr for quantize)
+};
+
 struct vk_op_mul_mat_scale_push_constants {
     uint32_t ne0; uint32_t ne1; uint32_t ne2; uint32_t ne3;
     uint32_t sne0; uint32_t sne1; uint32_t sne2; uint32_t sne3;
@@ -238,6 +245,8 @@ struct vk_op_fwht_push_constants {
     uint32_t src_offset;
     uint32_t dst_offset;
     float scale;
+    uint32_t sign_offset;
+    uint32_t sign_n_rows;
 };
 
 struct vk_op_dsv4_hc_comb_push_constants {
@@ -862,22 +871,24 @@ struct vk_op_lightning_indexer_push_constants {
 static_assert(sizeof(vk_op_lightning_indexer_push_constants) <= 128);
 
 struct vk_op_gated_delta_net_push_constants {
-    uint32_t H;
+    uint32_t H_n_seqs;         // H (0..15) | n_seqs (16..31)
     uint32_t n_tokens;
-    uint32_t n_seqs;
     uint32_t s_off;
     uint32_t sq1, sq2, sq3;
     uint32_t sk1, sk2, sk3;
     uint32_t sv1, sv2, sv3;
     uint32_t sb1, sb2, sb3;
-    uint32_t neq1, rq3;
+    uint32_t neq1_rq3;         // neq1 (0..15) | rq3 (16..31)
     float scale;
     uint32_t K;
-    uint32_t n_pend, keep;     // replay: pending tokens per seq, write the state after the replay
+    uint32_t flags_npend;      // n_pend (0..15) | keep (16) | tree_n (17..23) | rep_indirect (24)
     uint32_t spk1, spk2, spk3; // replay: pend_k, pend_v and pend_gb strides in floats
     uint32_t spv1, spv2, spv3;
     uint32_t spg1, spg2, spg3;
+    uint32_t tree_restore0, tree_restore1, tree_save0, tree_save1;
 };
+
+static_assert(sizeof(vk_op_gated_delta_net_push_constants) <= 128);
 
 struct vk_op_ssm_scan_push_constants {
     uint32_t nb02, nb03, nb12, nb13;
@@ -894,7 +905,10 @@ struct vk_op_ssm_conv_push_constants {
     uint32_t nb11;
     uint32_t dst_nb0, dst_nb1, dst_nb2;
     uint32_t nc, ncs, nr, n_t, n_s;
+    uint32_t tree_n, tree_p0, tree_p1, tree_p2, tree_p3;
 };
+
+static_assert(sizeof(vk_op_ssm_conv_push_constants) <= 128);
 
 struct vk_op_conv2d_push_constants {
     uint32_t Cout;

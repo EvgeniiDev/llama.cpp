@@ -157,7 +157,7 @@ float SplitRowSO(const in uint32_t r, const in uint32_t c, const in float elem, 
 float StoreOut(const in uint32_t r, const in uint32_t c, const in float elem,
                const in uint32_t out_base, const in uint32_t valid) {
     if (r < valid) {
-        data_dst[out_base + r * (D * p.H) + c] = elem;
+        data_dst[out_base + r * (D * GDN_H) + c] = elem;
     }
     return elem;
 }
@@ -339,14 +339,14 @@ void main() {
     const uint tid     = gl_LocalInvocationID.x;
     const uint v0      = gl_WorkGroupID.x * V;
 
-    const uint iq1 = head_id % p.neq1;
-    const uint iq3 = seq_id / p.rq3;
+    const uint iq1 = head_id % GDN_NEQ1;
+    const uint iq3 = seq_id / GDN_RQ3;
 
-    const uint state_base = (seq_id * p.H + head_id) * (D * D);
+    const uint state_base = (seq_id * GDN_H + head_id) * (D * D);
 
 #ifdef GMEM_MIRROR
     const uint mir_stride = uint(LDP) * V;
-    const uint mir_block  = (head_id * p.n_seqs + seq_id) * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+    const uint mir_block  = (head_id * GDN_N_SEQS + seq_id) * gl_NumWorkGroups.x + gl_WorkGroupID.x;
     const uint mir_h      = mir_block * mir_stride * 2u;
     const uint mir_l      = mir_h + mir_stride;
 #endif
@@ -451,7 +451,7 @@ void main() {
             coopMatLoad(svh, sh_soh, c_o, V, ROW);
             coopMatLoad(svl, sh_sol, c_o, V, ROW);
             PRODUCT(O, ph, pl, svh, svl);
-            const uint out_base = (seq_id * p.n_tokens * p.H + head_id) * D + v0 + c_o + t0 * (D * p.H);
+            const uint out_base = (seq_id * p.n_tokens * GDN_H + head_id) * D + v0 + c_o + t0 * (D * GDN_H);
             coopMatPerElementEXT(O, O, StoreOut, out_base, valid);
         }
         // delta2 = solved * carry -> sh_dh/dl (all threads)

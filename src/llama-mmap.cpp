@@ -38,6 +38,14 @@
 #include <TargetConditionals.h>
 #endif
 
+#if defined(__linux__)
+#include <atomic>
+#include <climits>
+#include <sys/syscall.h>
+#include <sys/uio.h>
+#include <vector>
+#endif
+
 #ifdef _WIN32
 #    define llama_mmap_ftell _ftelli64
 #    define llama_mmap_fseek _fseeki64
@@ -1126,6 +1134,71 @@ void llama_prefetch(llama_memory_ranges mr) {
                 llama_format_win_err(GetLastError()).c_str());
     }
 #else
+#if defined(__linux__) && defined(__NR_process_madvise) && defined(__NR_pidfd_open)
+    static const bool no_batch_madvise = std::getenv("BMOE_NO_BATCH_MADVISE") != nullptr;
+    if (!no_batch_madvise && mr.size() >= 16) {
+        struct self_pidfd_holder {
+            pid_t pid = -1;
+            int   fd  = -1;
+            self_pidfd_holder() {
+                pid = getpid();
+                fd  = (int) syscall(__NR_pidfd_open, pid, 0u);
+            }
+            ~self_pidfd_holder() {
+                if (fd >= 0) {
+                    close(fd);
+                }
+            }
+        };
+        static const self_pidfd_holder self_pidfd;
+        static std::atomic<bool> batch_madvise_disabled{false};
+
+        if (self_pidfd.fd >= 0 && self_pidfd.pid == getpid() &&
+                !batch_madvise_disabled.load(std::memory_order_relaxed)) {
+            constexpr size_t k_max_iov =
+#ifdef UIO_MAXIOV
+                UIO_MAXIOV;
+#else
+                1024;
+#endif
+            std::vector<struct iovec> iovs;
+            iovs.reserve(std::min(mr.size(), k_max_iov));
+
+            size_t idx = 0;
+            bool batch_ok = true;
+            while (idx < mr.size()) {
+                const size_t chunk = std::min(mr.size() - idx, k_max_iov);
+                iovs.clear();
+                for (size_t i = 0; i < chunk; ++i) {
+                    iovs.push_back({ const_cast<void *>(mr[idx + i].addr), mr[idx + i].size });
+                }
+                const ssize_t ret = (ssize_t) syscall(
+                    __NR_process_madvise, self_pidfd.fd, iovs.data(), iovs.size(), MADV_WILLNEED, 0u);
+                if (ret < 0) {
+                    if (errno == EINTR) {
+                        continue;
+                    }
+                    if (errno == ENOSYS || errno == EPERM || errno == EACCES || errno == EINVAL) {
+                        batch_madvise_disabled.store(true, std::memory_order_relaxed);
+                    }
+                    batch_ok = false;
+                    break;
+                }
+                idx += chunk;
+            }
+            if (batch_ok) {
+                return;
+            }
+            for (; idx < mr.size(); ++idx) {
+                if (madvise(const_cast<void *>(mr[idx].addr), mr[idx].size, MADV_WILLNEED) != 0) {
+                    LLAMA_LOG_WARN("llama_prefetch: madvise(MADV_WILLNEED) failed: %s\n", strerror(errno));
+                    return;
+                }
+            }
+            return;
+        }
+    }
+#endif
     for (const auto & range : mr) {
         // TODO: in a follow-up, use posix_madvise(.., POSIX_MADV_WILLNEED) to match the rest of this file
         if (madvise(const_cast<void *>(range.addr), range.size, MADV_WILLNEED) != 0) {

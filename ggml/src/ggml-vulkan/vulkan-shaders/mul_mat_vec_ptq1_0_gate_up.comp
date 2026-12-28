@@ -1,0 +1,258 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+#if USE_SUBGROUP_ADD || USE_SUBGROUP_ADD_NO_SHMEM
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#endif
+
+#include "types.glsl"
+
+layout (binding = 0) readonly buffer AGateU32 { uint  data_ag_u32[]; };
+layout (binding = 1) readonly buffer AUpU32   { uint  data_au_u32[]; };
+layout (binding = 2) readonly buffer B        { float data_b[];      };
+layout (binding = 3) writeonly buffer D       { float data_d[];      };
+
+layout (push_constant) uniform parameter
+{
+    uint ncols;
+    uint stride_a;
+    uint stride_b;
+    uint stride_d;
+
+    uint batch_stride_a;
+    uint batch_stride_b;
+    uint batch_stride_d;
+
+    uint fusion_flags;
+
+    uint base_work_group_y;
+    uint ne02;
+    uint ne12;
+    uint broadcast2;
+    uint broadcast3;
+} p;
+
+layout (constant_id = 0) const uint BLOCK_SIZE = 32;
+layout (constant_id = 1) const uint NUM_ROWS = 4;
+layout (constant_id = 2) const uint NUM_COLS = 1;
+
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+
+FLOAT_TYPE temp_g[NUM_COLS][NUM_ROWS];
+FLOAT_TYPE temp_u[NUM_COLS][NUM_ROWS];
+
+#ifndef USE_SUBGROUP_ADD_NO_SHMEM
+shared FLOAT_TYPE tmpsh_g[NUM_COLS][NUM_ROWS][BLOCK_SIZE];
+shared FLOAT_TYPE tmpsh_u[NUM_COLS][NUM_ROWS][BLOCK_SIZE];
+#endif
+
+const uint QH_POW3_PACKED = 1u | (3u << 8) | (9u << 16) | (27u << 24);
+const uint PTQ1_MAGIC = 0x54005400u;
+const uint PTQ1_MASK  = 0x54FF54FFu;
+
+// Fused dense PTQ1_0 ffn_gate + ffn_up + SwiGLU (n=1) using P1 magic-float SWAR + telescoping:
+// Computes telescoping coefficients c once and reuses across BOTH gate and up matrices (2x reuse).
+void calc_block(
+        const uint itid, const uint qh_shift, const uint qh_pow3,
+        const uint i, const uint num_blocks_per_row,
+        const uint first_row, const uint num_rows) {
+    if (i >= num_blocks_per_row) {
+        return;
+    }
+
+    const uint yb = i * QUANT_K_PTQ1_0 + itid;
+
+    FLOAT_TYPE ca[6], cb[6], cc[6], cq[2];
+    FLOAT_TYPE ksum;
+    {
+        FLOAT_TYPE ba[5], bb[5], bc[5];
+        [[unroll]] for (uint k = 0; k < 5; ++k) {
+            ba[k] = FLOAT_TYPE(data_b[yb +       16u * k]);
+            bb[k] = FLOAT_TYPE(data_b[yb +  8u + 16u * k]);
+            bc[k] = FLOAT_TYPE(data_b[yb + 80u +  8u * k]);
+        }
+        const FLOAT_TYPE bq = FLOAT_TYPE(data_b[yb + 120u]);
+
+        const FLOAT_TYPE s16 = FLOAT_TYPE(0.0625);
+        ca[0] = FLOAT_TYPE(3.0) * s16 * ba[0];
+        cb[0] = FLOAT_TYPE(3.0) * s16 * bb[0];
+        cc[0] = FLOAT_TYPE(3.0) * s16 * bc[0];
+        [[unroll]] for (uint k = 1; k < 5; ++k) {
+            ca[k] = s16 * fma(FLOAT_TYPE(3.0), ba[k], -ba[k - 1]);
+            cb[k] = s16 * fma(FLOAT_TYPE(3.0), bb[k], -bb[k - 1]);
+            cc[k] = s16 * fma(FLOAT_TYPE(3.0), bc[k], -bc[k - 1]);
+        }
+        ca[5] = -s16 * ba[4];
+        cb[5] = -s16 * bb[4];
+        cc[5] = -s16 * bc[4];
+        cq[0] = FLOAT_TYPE(3.0) * s16 * bq;
+        cq[1] = -s16 * bq;
+
+        const FLOAT_TYPE sumb = ((ba[0] + ba[1]) + (ba[2] + ba[3])) + ((bb[0] + bb[1]) + (bb[2] + bb[3]))
+                              + ((bc[0] + bc[1]) + (bc[2] + bc[3])) + ((ba[4] + bb[4]) + (bc[4] + bq));
+        ksum = FLOAT_TYPE(9.0) * sumb;
+    }
+
+    // P2: pointer-increment u32 A-loads + interleaved gate/up prefetch + advance wa/wb before FMA
+    const uint stride7 = num_blocks_per_row * 7u;
+    const uint b_sh    = (itid & 3u) << 3u;
+    uint base_qh       = (first_row * num_blocks_per_row + i) * 7u;
+    uint base_q        = base_qh + (itid >> 2u);
+
+    uint gw_a  = data_ag_u32[base_q];
+    uint gw_b  = data_ag_u32[base_q + 2u];
+    uint gw_c  = data_ag_u32[base_q + 4u];
+    uint gqh_d = data_ag_u32[base_qh + 6u];
+
+    [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+        // Issue Up loads BEFORE Gate FMAs to hide latency
+        const uint uw_a  = data_au_u32[base_q];
+        const uint uw_b  = data_au_u32[base_q + 2u];
+        const uint uw_c  = data_au_u32[base_q + 4u];
+        const uint uqh_d = data_au_u32[base_qh + 6u];
+
+        // Gate row
+        {
+            const uint qa = bitfieldExtract(gw_a, int(b_sh), 8);
+            const uint qb = bitfieldExtract(gw_b, int(b_sh), 8);
+            const uint qc = bitfieldExtract(gw_c, int(b_sh), 8);
+            const FLOAT_TYPE d = FLOAT_TYPE(unpackHalf2x16(gqh_d).y);
+            const uint yq = ((gqh_d >> qh_shift) * qh_pow3) & 0xFFu;
+
+            uint wa = pack32(u16vec2(uint16_t(qa), uint16_t(qb))) | PTQ1_MAGIC;
+            uint wb = pack32(u16vec2(uint16_t(qc), uint16_t(yq))) | PTQ1_MAGIC;
+
+            FLOAT_TYPE acc = -ksum;
+            [[unroll]] for (uint k = 0; k < 6; ++k) {
+                const f16vec2 va = unpackFloat2x16(wa);
+                const f16vec2 vb = unpackFloat2x16(wb);
+                if (k < 5) {
+                    wa = (wa + (wa << 1)) & PTQ1_MASK;
+                    wb = (wb + (wb << 1)) & PTQ1_MASK;
+                }
+                acc = fma(ca[k], FLOAT_TYPE(va.x), acc);
+                acc = fma(cb[k], FLOAT_TYPE(va.y), acc);
+                acc = fma(cc[k], FLOAT_TYPE(vb.x), acc);
+                if (k < 2) {
+                    acc = fma(cq[k], FLOAT_TYPE(vb.y), acc);
+                }
+            }
+            temp_g[0][n] = fma(d, acc, temp_g[0][n]);
+        }
+
+        // Branchless prefetch next row's Gate BEFORE Up FMAs (avoids dynamic branch on tail workgroup)
+        const uint adv = (n + 1u < num_rows) ? stride7 : 0u;
+        base_q  += adv;
+        base_qh += adv;
+        if (n + 1u < NUM_ROWS) {
+            gw_a  = data_ag_u32[base_q];
+            gw_b  = data_ag_u32[base_q + 2u];
+            gw_c  = data_ag_u32[base_q + 4u];
+            gqh_d = data_ag_u32[base_qh + 6u];
+        }
+
+        // Up row
+        {
+            const uint qa = bitfieldExtract(uw_a, int(b_sh), 8);
+            const uint qb = bitfieldExtract(uw_b, int(b_sh), 8);
+            const uint qc = bitfieldExtract(uw_c, int(b_sh), 8);
+            const FLOAT_TYPE d = FLOAT_TYPE(unpackHalf2x16(uqh_d).y);
+            const uint yq = ((uqh_d >> qh_shift) * qh_pow3) & 0xFFu;
+
+            uint wa = pack32(u16vec2(uint16_t(qa), uint16_t(qb))) | PTQ1_MAGIC;
+            uint wb = pack32(u16vec2(uint16_t(qc), uint16_t(yq))) | PTQ1_MAGIC;
+
+            FLOAT_TYPE acc = -ksum;
+            [[unroll]] for (uint k = 0; k < 6; ++k) {
+                const f16vec2 va = unpackFloat2x16(wa);
+                const f16vec2 vb = unpackFloat2x16(wb);
+                if (k < 5) {
+                    wa = (wa + (wa << 1)) & PTQ1_MASK;
+                    wb = (wb + (wb << 1)) & PTQ1_MASK;
+                }
+                acc = fma(ca[k], FLOAT_TYPE(va.x), acc);
+                acc = fma(cb[k], FLOAT_TYPE(va.y), acc);
+                acc = fma(cc[k], FLOAT_TYPE(vb.x), acc);
+                if (k < 2) {
+                    acc = fma(cq[k], FLOAT_TYPE(vb.y), acc);
+                }
+            }
+            temp_u[0][n] = fma(d, acc, temp_u[0][n]);
+        }
+    }
+}
+
+void reduce_and_store_swiglu(const uint32_t first_row, const uint32_t num_rows, const uint tid) {
+#ifdef USE_SUBGROUP_ADD_NO_SHMEM
+    [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+        const float g = float(subgroupAdd(temp_g[0][n]));
+        const float u = float(subgroupAdd(temp_u[0][n]));
+        if (tid == 0u) {
+            data_d[first_row + n] = (g / (1.0f + exp(-g))) * u;
+        }
+    }
+#else
+    [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+        tmpsh_g[0][n][tid] = temp_g[0][n];
+        tmpsh_u[0][n][tid] = temp_u[0][n];
+    }
+    barrier();
+    for (uint s = BLOCK_SIZE >> 1u; s > 0u; s >>= 1u) {
+        if (tid < s) {
+            [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+                tmpsh_g[0][n][tid] += tmpsh_g[0][n][tid + s];
+                tmpsh_u[0][n][tid] += tmpsh_u[0][n][tid + s];
+            }
+        }
+        barrier();
+    }
+    if (tid == 0u) {
+        [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+            const float g = float(tmpsh_g[0][n][0]);
+            const float u = float(tmpsh_u[0][n][0]);
+            data_d[first_row + n] = (g / (1.0f + exp(-g))) * u;
+        }
+    }
+#endif
+}
+
+void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
+    const uint num_blocks_per_row = p.ncols / QUANT_K_PTQ1_0;
+    const uint it_size = gl_WorkGroupSize.x >> 3u;
+    const uint tid = gl_LocalInvocationID.x;
+    const uint itid = tid & 7u;
+    const uint ix = tid >> 3u;
+
+    const uint qh_shift = (itid & 1u) * 8u;
+    const uint qh_pow3 = (QH_POW3_PACKED >> (8u * (itid >> 1u))) & 0xFFu;
+
+    [[unroll]] for (uint n = 0; n < NUM_ROWS; ++n) {
+        temp_g[0][n] = FLOAT_TYPE(0);
+        temp_u[0][n] = FLOAT_TYPE(0);
+    }
+
+    for (uint i0 = 0; i0 < num_blocks_per_row; i0 += it_size) {
+        calc_block(itid, qh_shift, qh_pow3, i0 + ix, num_blocks_per_row, first_row, num_rows);
+    }
+
+    reduce_and_store_swiglu(first_row, num_rows, tid);
+}
+
+void main() {
+    const uint first_row = NUM_ROWS * (gl_WorkGroupID.x + gl_NumWorkGroups.x * gl_WorkGroupID.z);
+    if (first_row + NUM_ROWS <= p.stride_d) {
+        compute_outputs(first_row, NUM_ROWS);
+    } else {
+        if (first_row >= p.stride_d) {
+            return;
+        }
+        compute_outputs(first_row, p.stride_d - first_row);
+    }
+}

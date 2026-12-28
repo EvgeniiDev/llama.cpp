@@ -97,6 +97,54 @@ void get_offsets(out uint a_offset, out uint b_offset, out uint d_offset) {
 #endif
 }
 
+#ifdef MUL_MAT_ID_GROUPED
+uint g_col_count;
+uint g_b_offs[4];
+uint g_d_offs[4];
+uint g_w_offs[4];
+
+bool get_grouped_offsets(out uint a_offset) {
+    const uint tile_idx = gl_WorkGroupID.y;
+    if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_CPU_GROUPED) != 0) {
+        const uint base = p.expert_i1;
+        const uint tile_limit = ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_ZERO_TILES) != 0)
+            ? uint(data_ids[base + 1])
+            : uint(data_ids[base + 0]);
+        if (tile_idx >= tile_limit) {
+            return false;
+        }
+        const uint raw_exp = uint(data_ids[base + 2 + 2 * tile_idx]);
+        expert_skip = (raw_exp == 0xffffffffu);
+        expert_id = expert_skip ? 0u : raw_exp;
+        g_col_count = uint(data_ids[base + 2 + 2 * tile_idx + 1]);
+    } else {
+        const uint total_tiles = uint(data_ids[0]);
+        if (tile_idx >= total_tiles) {
+            return false;
+        }
+        expert_id = uint(data_ids[1 + 2 * tile_idx]);
+        expert_skip = false;
+        g_col_count = uint(data_ids[1 + 2 * tile_idx + 1]);
+    }
+    if (g_col_count == 0) {
+        return false;
+    }
+
+    [[unroll]] for (uint j = 0; j < 4; ++j) {
+        const uint jj = min(j, g_col_count - 1);
+        const uint packed = uint(data_ids[p.ids_row_offset + 4 * tile_idx + jj]);
+        const uint tok = packed >> 16;
+        const uint slot = packed & 0xffffu;
+        g_b_offs[j] = (slot % p.ne11) * p.stride_b + tok * p.batch_stride_b;
+        g_d_offs[j] = slot * p.stride_d + tok * p.batch_stride_d;
+        g_w_offs[j] = tok * p.nei0 + slot;
+    }
+
+    a_offset = expert_id * (p.batch_stride_a / QUANT_K);
+    return true;
+}
+#endif
+
 layout (constant_id = 0) const uint BLOCK_SIZE = 32;
 layout (constant_id = 1) const uint NUM_ROWS = 1;
 layout (constant_id = 2) const uint NUM_COLS = 1;
@@ -140,6 +188,28 @@ void store_output(const uint j, const uint n, const uint d_offset, const uint fi
     store_result(j*p.batch_stride_d + d_offset + first_row + n, value);
 }
 
+#ifdef MUL_MAT_ID
+void store_zero_skipped(const uint d_offset, const uint first_row, const uint num_rows, const uint tid) {
+    [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+        for (uint n = tid; n < num_rows; n += BLOCK_SIZE) {
+            store_output(j, n, d_offset, first_row, FLOAT_TYPE(0));
+        }
+    }
+}
+#endif
+
+#ifdef MUL_MAT_ID_GROUPED
+void store_zero_grouped(const uint first_row, const uint num_rows, const uint tid) {
+    [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+        if (j < g_col_count) {
+            for (uint n = tid; n < num_rows; n += BLOCK_SIZE) {
+                data_d[g_d_offs[j] + first_row + n] = D_TYPE(0);
+            }
+        }
+    }
+}
+#endif
+
 // The reductions below spread the NUM_COLS x NUM_ROWS results over the invocations: result e is
 // column e / NUM_ROWS, row e % NUM_ROWS, and invocation e % BLOCK_SIZE stores it. A generated
 // epilogue loads its own operands, and this way those loads run in parallel.
@@ -178,6 +248,44 @@ void reduce_result(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const in uint32_t 
         }
     }
 }
+
+#ifdef MUL_MAT_ID_GROUPED
+void reduce_result_grouped(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const in uint32_t first_row, const in uint32_t num_rows, const in uint32_t tid) {
+    [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+        if (j < g_col_count) {
+            [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+                temp[j][n] = subgroupAdd(temp[j][n]);
+            }
+        }
+    }
+
+    // The workgroup is one full subgroup in this mode, so every invocation has all the sums.
+    [[unroll]] for (uint e0 = 0; e0 < NUM_RESULTS; e0 += BLOCK_SIZE) {
+        const uint e = e0 + tid;
+        const uint j = e / NUM_ROWS;
+        const uint n = e % NUM_ROWS;
+        if (result_in_range(e) && j < g_col_count && n < num_rows) {
+            // Select the sum and output offset with constant indices, because a dynamic index can move temp to memory.
+            FLOAT_TYPE value = FLOAT_TYPE(0);
+            uint d_off = 0;
+            uint w_off = 0;
+            [[unroll]] for (uint jj = 0; jj < NUM_COLS; ++jj) {
+                [[unroll]] for (uint nn = 0; nn < NUM_ROWS; ++nn) {
+                    if (jj * NUM_ROWS + nn == e) {
+                        value = temp[jj][nn];
+                        d_off = g_d_offs[jj];
+                        w_off = g_w_offs[jj];
+                    }
+                }
+            }
+            if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_MOE_WEIGHTS) != 0) {
+                value *= FLOAT_TYPE(data_fuse0[w_off]);
+            }
+            store_output(0, n, d_off, first_row, value);
+        }
+    }
+}
+#endif
 #else
 shared FLOAT_TYPE tmpsh[NUM_COLS][NUM_ROWS][BLOCK_SIZE];
 
@@ -241,6 +349,95 @@ void reduce_result(FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const in uint32_t d_offs
     }
 #endif
 }
+
+#ifdef MUL_MAT_ID_GROUPED
+void reduce_result_grouped(FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const in uint32_t first_row, const in uint32_t num_rows, const in uint32_t tid) {
+#if USE_SUBGROUP_ADD
+    [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+        if (j < g_col_count) {
+            [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+                temp[j][n] = subgroupAdd(temp[j][n]);
+            }
+        }
+    }
+
+    if (gl_SubgroupInvocationID == 0) {
+        [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+            if (j < g_col_count) {
+                [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+                    tmpsh[j][n][gl_SubgroupID] = temp[j][n];
+                }
+            }
+        }
+    }
+    barrier();
+    [[unroll]] for (uint e0 = 0; e0 < NUM_RESULTS; e0 += BLOCK_SIZE) {
+        const uint e = e0 + tid;
+        const uint j = e / NUM_ROWS;
+        const uint n = e % NUM_ROWS;
+        if (result_in_range(e) && j < g_col_count && n < num_rows) {
+            FLOAT_TYPE value = FLOAT_TYPE(0);
+            [[unroll]] for (uint s = 0; s < gl_NumSubgroups; ++s) {
+                value += tmpsh[j][n][s];
+            }
+            uint d_off = 0;
+            uint w_off = 0;
+            [[unroll]] for (uint jj = 0; jj < NUM_COLS; ++jj) {
+                if (jj == j) {
+                    d_off = g_d_offs[jj];
+                    w_off = g_w_offs[jj];
+                }
+            }
+            if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_MOE_WEIGHTS) != 0) {
+                value *= FLOAT_TYPE(data_fuse0[w_off]);
+            }
+            store_output(0, n, d_off, first_row, value);
+        }
+    }
+#else
+    [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+        if (j < g_col_count) {
+            [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+                tmpsh[j][n][tid] = temp[j][n];
+            }
+        }
+    }
+    barrier();
+    [[unroll]] for (uint s = BLOCK_SIZE/2; s > 0; s >>= 1) {
+        if (tid < s) {
+            [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+                if (j < g_col_count) {
+                    [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+                        tmpsh[j][n][tid] += tmpsh[j][n][tid + s];
+                    }
+                }
+            }
+        }
+        barrier();
+    }
+    [[unroll]] for (uint e0 = 0; e0 < NUM_RESULTS; e0 += BLOCK_SIZE) {
+        const uint e = e0 + tid;
+        const uint j = e / NUM_ROWS;
+        const uint n = e % NUM_ROWS;
+        if (result_in_range(e) && j < g_col_count && n < num_rows) {
+            FLOAT_TYPE value = tmpsh[j][n][0];
+            uint d_off = 0;
+            uint w_off = 0;
+            [[unroll]] for (uint jj = 0; jj < NUM_COLS; ++jj) {
+                if (jj == j) {
+                    d_off = g_d_offs[jj];
+                    w_off = g_w_offs[jj];
+                }
+            }
+            if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_MOE_WEIGHTS) != 0) {
+                value *= FLOAT_TYPE(data_fuse0[w_off]);
+            }
+            store_output(0, n, d_off, first_row, value);
+        }
+    }
+#endif
+}
+#endif
 #endif
 
 // Each row group uses num_blocks_per_row groups of 16 threads. Its row offset is rs = ix / num_blocks_per_row.
@@ -263,6 +460,20 @@ void reduce_result_row_groups(const in FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], cons
     }
     reduce_result(rows, d_offset, first_row, NUM_ROWS, tid);
 }
+
+#ifdef MUL_MAT_ID_GROUPED
+void reduce_result_row_groups_grouped(const in FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const in uint row_groups, const in uint rs, const in uint32_t first_row, const in uint32_t tid) {
+    FLOAT_TYPE rows[NUM_COLS][NUM_ROWS];
+    if (row_groups == 2) {
+        MMV_MOVE_ROW_GROUPS(2)
+    } else if (row_groups == 4) {
+        MMV_MOVE_ROW_GROUPS(4)
+    } else {
+        MMV_MOVE_ROW_GROUPS(8)
+    }
+    reduce_result_grouped(rows, first_row, NUM_ROWS, tid);
+}
+#endif
 
 // Compare against specialization constants to avoid runtime division in the common path.
 uint mmv_row_groups(const uint num_blocks_per_row, const uint it_size, const uint num_rows) {

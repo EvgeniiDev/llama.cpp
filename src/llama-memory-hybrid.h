@@ -84,6 +84,11 @@ public:
     llama_kv_cache * get_mem_attn() const;
     llama_memory_recurrent * get_mem_recr() const;
 
+    // Tree speculation support (forwards to both attention KV and recurrent memory)
+    void set_tree_spec(int32_t n_nodes, const int32_t * parents);
+    void clear_tree_spec();
+    bool commit_tree_path(int32_t n_keep, const int32_t * keep_node_ids);
+
 private:
     const llama_hparams & hparams;
 

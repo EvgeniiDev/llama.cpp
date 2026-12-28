@@ -78,6 +78,7 @@ struct llama_context {
 
     llama_memory_t get_memory() const;
     bool set_moe_cache_fill(llama_moe_cache_fill_fn fn, void * user_data, size_t dst_align);
+    bool set_moe_cache_fill_cancel(llama_moe_cache_fill_cancel_fn fn);
     bool moe_cache_fill_staged() const;
     size_t moe_cache_warm(const uint32_t * keys, size_t n);
 
@@ -88,6 +89,10 @@ struct llama_context {
 
     float * get_logits();
     float * get_logits_ith(int32_t i);
+    int32_t get_draft_topk_ith(int32_t i, llama_token * ids_out, float * probs_out, int32_t k);
+
+    void set_tree_spec(int32_t n_nodes, const int32_t * parents);
+    bool commit_tree_path(int32_t n_keep, const int32_t * keep_node_ids);
 
     float * get_embeddings();
     float * get_embeddings_ith(int32_t i);
@@ -139,6 +144,7 @@ struct llama_context {
     bool set_embeddings_nextn_dev(bool value);
     bool get_h_nextn_rows(int64_t row0, int64_t n_rows, float * out);
     bool set_h_nextn_rows(int64_t row0, int64_t n_rows, const float * data);
+    bool copy_h_nextn_rows(int64_t src_row, int64_t dst_row, int64_t n_rows);
 
     // state rows read from the h_nextn device buffer of ctx_src, see llama_set_ctx_state_src()
     bool set_ctx_state_src(llama_context * ctx_src);
@@ -375,6 +381,18 @@ private:
 
     // decode output (2-dimensional array: [n_outputs][n_vocab])
     buffer_view<float> logits = {nullptr, 0};
+
+    // GPU MTP draft top-K output (only populated when graph sets t_draft_topk_ids/probs)
+    buffer_view<int32_t> draft_topk_ids   = {nullptr, 0};
+    buffer_view<float>   draft_topk_probs = {nullptr, 0};
+    int32_t              draft_topk_k     = 0;
+    bool                 draft_topk_valid = false;
+    std::vector<int32_t> mtp_d2t_host;
+    bool                 mtp_d2t_host_ready = false;
+
+    // Pending tree speculation topology for the next decode() call (auto-cleared after decode)
+    int32_t tree_spec_n = 0;
+    int32_t tree_spec_parents[16] = { -1 };
 
     // embeddings output (2-dimensional array: [n_outputs][n_embd])
     // populated only when pooling_type == LLAMA_POOLING_TYPE_NONE

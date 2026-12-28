@@ -46,6 +46,7 @@ const std::vector<std::string> type_names = {
     "mxfp4",
     "nvfp4",
     "tq1_0",
+    "ptq1_0",
     "tq2_0",
     "bf16",
     "f8_e4m3",
@@ -452,7 +453,7 @@ void process_shaders() {
     for (const auto& tname : type_names) {
         // mul mat vec
         std::string data_a_key = "DATA_A_" + to_uppercase(tname);
-        std::string shader = (string_ends_with(tname, "_k") || string_starts_with(tname, "iq1_") || string_starts_with(tname, "iq2_") || string_starts_with(tname, "iq3_") || tname == "iq4_xs" || tname == "tq2_0" || tname == "tq1_0") ? "mul_mat_vec_" + tname + ".comp" : "mul_mat_vec.comp";
+        std::string shader = (string_ends_with(tname, "_k") || string_starts_with(tname, "iq1_") || string_starts_with(tname, "iq2_") || string_starts_with(tname, "iq3_") || tname == "iq4_xs" || tname == "tq2_0" || tname == "tq1_0" || tname == "ptq1_0" || tname == "q2_0") ? "mul_mat_vec_" + tname + ".comp" : "mul_mat_vec.comp";
 
         string_to_spv("mul_mat_vec_" + tname + "_f32_f32", shader, merge_maps(base_dict, {{data_a_key, "1"}, {"B_TYPE", "float"}, {"B_TYPEV2", "vec2"}, {"B_TYPEV4", "vec4"}, {"D_TYPE", "float"}}));
         string_to_spv("mul_mat_vec_" + tname + "_f16_f32", shader, merge_maps(base_dict, {{data_a_key, "1"}, {"B_TYPE", "float16_t"}, {"B_TYPEV2", "f16vec2"}, {"B_TYPEV4", "f16vec4"}, {"D_TYPE", "float"}}));
@@ -478,6 +479,24 @@ void process_shaders() {
         string_to_spv("mul_mat_vec_id_" + tname + "_f32_f32", shader, merge_maps(base_dict, {{"MUL_MAT_ID", "1"}, {data_a_key, "1"}, {"B_TYPE", "float"}, {"B_TYPEV2", "vec2"}, {"B_TYPEV4", "vec4"}, {"D_TYPE", "float"}}));
         string_to_spv("mul_mat_vec_id_" + tname + "_f32_f32_subgroup", shader, merge_maps(base_dict, {{"MUL_MAT_ID", "1"}, {data_a_key, "1"}, {"B_TYPE", "float"}, {"B_TYPEV2", "vec2"}, {"B_TYPEV4", "vec4"}, {"D_TYPE", "float"}, {"USE_SUBGROUP_ADD", "1"}}));
         string_to_spv("mul_mat_vec_id_" + tname + "_f32_f32_subgroup_no_shmem", shader, merge_maps(base_dict, {{"MUL_MAT_ID", "1"}, {data_a_key, "1"}, {"B_TYPE", "float"}, {"B_TYPEV2", "vec2"}, {"B_TYPEV4", "vec4"}, {"D_TYPE", "float"}, {"USE_SUBGROUP_ADD_NO_SHMEM", "1"}}));
+
+        if (tname == "iq4_xs" || tname == "q4_k") {
+            string_to_spv("mul_mat_vec_id_grouped_" + tname + "_f32_f32", shader, merge_maps(base_dict, {{"MUL_MAT_ID", "1"}, {"MUL_MAT_ID_GROUPED", "1"}, {data_a_key, "1"}, {"B_TYPE", "float"}, {"B_TYPEV2", "vec2"}, {"B_TYPEV4", "vec4"}, {"D_TYPE", "float"}}));
+            string_to_spv("mul_mat_vec_id_grouped_" + tname + "_f32_f32_subgroup", shader, merge_maps(base_dict, {{"MUL_MAT_ID", "1"}, {"MUL_MAT_ID_GROUPED", "1"}, {data_a_key, "1"}, {"B_TYPE", "float"}, {"B_TYPEV2", "vec2"}, {"B_TYPEV4", "vec4"}, {"D_TYPE", "float"}, {"USE_SUBGROUP_ADD", "1"}}));
+            string_to_spv("mul_mat_vec_id_grouped_" + tname + "_f32_f32_subgroup_no_shmem", shader, merge_maps(base_dict, {{"MUL_MAT_ID", "1"}, {"MUL_MAT_ID_GROUPED", "1"}, {data_a_key, "1"}, {"B_TYPE", "float"}, {"B_TYPEV2", "vec2"}, {"B_TYPEV4", "vec4"}, {"D_TYPE", "float"}, {"USE_SUBGROUP_ADD_NO_SHMEM", "1"}}));
+        }
+
+        if (tname == "ptq1_0") {
+            string_to_spv("mul_mat_vec_ptq1_0_gate_up_f32_f32", "mul_mat_vec_ptq1_0_gate_up.comp", merge_maps(base_dict, {{data_a_key, "1"}, {"B_TYPE", "float"}, {"D_TYPE", "float"}}));
+            string_to_spv("mul_mat_vec_ptq1_0_gate_up_f32_f32_subgroup", "mul_mat_vec_ptq1_0_gate_up.comp", merge_maps(base_dict, {{data_a_key, "1"}, {"B_TYPE", "float"}, {"D_TYPE", "float"}, {"USE_SUBGROUP_ADD", "1"}}));
+            string_to_spv("mul_mat_vec_ptq1_0_gate_up_f32_f32_subgroup_no_shmem", "mul_mat_vec_ptq1_0_gate_up.comp", merge_maps(base_dict, {{data_a_key, "1"}, {"B_TYPE", "float"}, {"D_TYPE", "float"}, {"USE_SUBGROUP_ADD_NO_SHMEM", "1"}}));
+        }
+
+        if (tname == "iq4_xs") {
+            string_to_spv("mul_mat_vec_id_grouped_iq4_xs_gate_up_f32_f32", "mul_mat_vec_iq4_xs_gate_up.comp", merge_maps(base_dict, {{"MUL_MAT_ID", "1"}, {"MUL_MAT_ID_GROUPED", "1"}, {data_a_key, "1"}, {"B_TYPE", "float"}, {"B_TYPEV2", "vec2"}, {"B_TYPEV4", "vec4"}, {"D_TYPE", "float"}}));
+            string_to_spv("mul_mat_vec_id_grouped_iq4_xs_gate_up_f32_f32_subgroup", "mul_mat_vec_iq4_xs_gate_up.comp", merge_maps(base_dict, {{"MUL_MAT_ID", "1"}, {"MUL_MAT_ID_GROUPED", "1"}, {data_a_key, "1"}, {"B_TYPE", "float"}, {"B_TYPEV2", "vec2"}, {"B_TYPEV4", "vec4"}, {"D_TYPE", "float"}, {"USE_SUBGROUP_ADD", "1"}}));
+            string_to_spv("mul_mat_vec_id_grouped_iq4_xs_gate_up_f32_f32_subgroup_no_shmem", "mul_mat_vec_iq4_xs_gate_up.comp", merge_maps(base_dict, {{"MUL_MAT_ID", "1"}, {"MUL_MAT_ID_GROUPED", "1"}, {data_a_key, "1"}, {"B_TYPE", "float"}, {"B_TYPEV2", "vec2"}, {"B_TYPEV4", "vec4"}, {"D_TYPE", "float"}, {"USE_SUBGROUP_ADD_NO_SHMEM", "1"}}));
+        }
 
         if (tname == "f8_e4m3") {
             string_to_spv("mul_mat_vec_" + tname + "_f32_f32_native", shader, merge_maps(base_dict, {{data_a_key, "1"}, {"USE_NATIVE_FP8", "1"}, {"B_TYPE", "float"}, {"B_TYPEV2", "vec2"}, {"B_TYPEV4", "vec4"}, {"D_TYPE", "float"}}));
@@ -853,6 +872,7 @@ void process_shaders() {
     string_to_spv("gated_delta_net_f32", "gated_delta_net.comp", merge_maps(base_dict, {{"FLOAT_TYPE", "float"}, {"USE_SUBGROUP_ADD", "1"}, {"USE_SUBGROUP_CLUSTERED", "1"}}));
     string_to_spv("gated_delta_net_f32_nocluster", "gated_delta_net.comp", merge_maps(base_dict, {{"FLOAT_TYPE", "float"}, {"USE_SUBGROUP_ADD", "1"}, {"USE_SUBGROUP_CLUSTERED", "0"}}));
     string_to_spv("gated_delta_net_f32_shmem", "gated_delta_net.comp", merge_maps(base_dict, {{"FLOAT_TYPE", "float"}, {"USE_SUBGROUP_ADD", "0"}, {"USE_SUBGROUP_CLUSTERED", "0"}}));
+    string_to_spv("gated_delta_net_f32_tree", "gated_delta_net.comp", merge_maps(base_dict, {{"FLOAT_TYPE", "float"}, {"USE_SUBGROUP_ADD", "1"}, {"USE_SUBGROUP_CLUSTERED", "0"}, {"GDN_TREE", "1"}}));
 
     string_to_spv("gated_delta_net_f32", "gated_delta_net_cm2.comp", base_dict, true, false, true);
     string_to_spv("gated_delta_net_f32", "gated_delta_net_cm2.comp", merge_maps(base_dict, {{"GDN_REPLAY", "1"}}), true, false, true, false, "_rep");
@@ -952,6 +972,19 @@ void process_shaders() {
     string_to_spv("ssm_conv_f32", "ssm_conv.comp", {{"A_TYPE", "float"}});
 
     string_to_spv("topk_moe_f32", "topk_moe.comp", {});
+
+    // RP2_0 tile-packed PTQ1_0 kernels (Apple M5 U8xS8->S32 coopmat)
+    string_to_spv("quantize_q8_128_f32", "quantize_q8_128.comp", {{"B_TYPE", "float"}});
+    string_to_spv("quantize_q8_128_f16", "quantize_q8_128.comp", {{"B_TYPE", "float16_t"}});
+    string_to_spv("mul_mat_rp2_vec_n1_f32", "mul_mat_rp2_vec_n1.comp", {{"B_VEC4", "vec4"}});
+    string_to_spv("mul_mat_rp2_vec_n1_f16", "mul_mat_rp2_vec_n1.comp", {{"B_VEC4", "f16vec4"}});
+    string_to_spv("mul_mat_rp2_igemm_n16_bm64", "mul_mat_rp2_igemm_n16.comp", {}, true, true, false);
+    string_to_spv("mul_mat_rp2_igemm_n16_bm32", "mul_mat_rp2_igemm_n16.comp", {{"RP2_BM32", "1"}}, true, true, false);
+    string_to_spv("mul_mat_rp2_igemm_prefill_db32_af16", "mul_mat_rp2_igemm_prefill.comp", {}, true, true, false);
+    string_to_spv("mul_mat_rp2_igemm_prefill_db32_fp32", "mul_mat_rp2_igemm_prefill.comp", {{"RP2_PREFILL_FP32", "1"}}, true, true, false);
+    string_to_spv("mul_mat_ptq1_igemm_n16", "mul_mat_ptq1_igemm_n16.comp", {}, true, true, false);
+    string_to_spv("mul_mat_ptq1_igemm_prefill_db32_af16", "mul_mat_ptq1_igemm_prefill.comp", {}, true, true, false);
+    string_to_spv("mul_mat_ptq1_igemm_prefill_db32_fp32", "mul_mat_ptq1_igemm_prefill.comp", {{"PTQ1_PREFILL_FP32", "1"}}, true, true, false);
 
 }
 

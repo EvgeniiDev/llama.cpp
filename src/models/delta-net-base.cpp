@@ -3,6 +3,9 @@
 #include "llama-impl.h"
 #include "llama-memory-recurrent.h"
 
+#include <cstdlib>
+#include <cstring>
+
 llm_build_delta_net_base::llm_build_delta_net_base(const llm_graph_params & params) : llm_graph_context(params) {}
 
 std::pair<ggml_tensor *, ggml_tensor *> llm_build_delta_net_base::build_delta_net(
@@ -234,9 +237,22 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn_replay(
     ggml_tensor * cv  = ggml_reshape_4d(ctx0, spv,  S_v, H_v,   n_pend, spv->ne[1]);
     ggml_tensor * cgb = ggml_reshape_4d(ctx0, spgb, g0,  H_v, 2*n_pend, spgb->ne[1]);
 
+    static const bool no_dn_clean = std::getenv("BMOE_NO_DN_CLEAN") != nullptr;
+
     const auto gather = [&](ggml_tensor * rows, ggml_tensor * c) {
+        // On Vulkan, GGML_OP_GATED_DELTA_NET never fuses store_inputs() (unlike CUDA),
+        // ggml_vk_graph_optimize preserves view-base WAR ordering (base(cpy) == base(pk)),
+        // and ggml_vk_sync_buffers enforces the WAR barrier before store_inputs().
+        // Passing gathered=false lets build_rs() use its existing inp->rs_in_place fast path
+        // (0 dispatches when in-place, automatic gather+move when s_copy != kv_head / checkpoints).
+        // Require 256-byte offset alignment so ggml_vk_tensor_subbuffer(allow_misalign=false) never asserts.
+        const char * buf_name = rows->buffer != nullptr ? ggml_backend_buffer_name(rows->buffer) : nullptr;
+        const bool direct_replay = !no_dn_clean &&
+                rows->type == GGML_TYPE_F32 &&
+                buf_name != nullptr && std::strncmp(buf_name, "Vulkan", 6) == 0 &&
+                (kv_head * rows->nb[1]) % 256 == 0;
         // the gdn op can store the new inputs into these rows while it replays them, so it reads a copy
-        return ggml_reshape_4d(ctx0, build_rs(inp, rows, rows->ne[0], n_seqs, nullptr, true), c->ne[0], c->ne[1], c->ne[2], n_seqs);
+        return ggml_reshape_4d(ctx0, build_rs(inp, rows, rows->ne[0], n_seqs, nullptr, !direct_replay), c->ne[0], c->ne[1], c->ne[2], n_seqs);
     };
 
     ggml_tensor * pk  = gather(spk,  ck);
@@ -266,6 +282,11 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn_replay(
 
     // the gdn op replays the kept pending tokens, then runs the new tokens
     ggml_tensor * result = ggml_gated_delta_net_ext(ctx0, q, k, v, g, b, s, pk, pv, pgb, inp->rep_n, keep);
+
+    // Tree speculation: encode branch-point save/restore nibbles in op_params[3..7] (updated dynamically on graph reuse)
+    if (tree_n >= 2 && n_seqs == 1 && n_seq_tokens == tree_n) {
+        register_tree_gdn(result);
+    }
 
     ggml_tensor * output = ggml_view_4d(ctx0, result, S_v, H_v, n_seq_tokens, n_seqs,
             ggml_row_size(result->type, S_v),

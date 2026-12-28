@@ -359,6 +359,42 @@ uint tq1_0_trit(uint qbyte, uint t) {
 #define DATA_A_QUANT_K
 #endif
 
+#define QUANT_K_PTQ1_0 128
+
+// PTQ1_0: base-3 packed trits (group 128), 5 per byte in `qs` (24B: 16B+8B) and 4 in `qh` (2B).
+struct block_ptq1_0
+{
+    uint8_t qs[(QUANT_K_PTQ1_0 - 4 * QUANT_K_PTQ1_0 / 64) / 5];
+    uint8_t qh[QUANT_K_PTQ1_0 / 64];
+    float16_t d;
+};
+
+struct block_ptq1_0_packed32
+{
+    uint32_t qs[6]; // 24 bytes: qs[0..3] = stage1 (16B), qs[4..5] = stage2 (8B)
+    uint32_t qh_d;  // low 16 bits = qh[0..1], high 16 bits = float16_t d
+};
+
+// Element e in [0,127] -> its packed byte (0..23 qs, 24..25 qh) and digit.
+uint ptq1_0_byte_of(uint e) {
+    return e < 80u  ? (e % 16u)
+         : e < 120u ? 16u + ((e - 80u) % 8u)
+         : 24u + ((e - 120u) % 2u);
+}
+uint ptq1_0_digit_of(uint e) {
+    return e < 80u  ? (e / 16u)
+         : e < 120u ? ((e - 80u) / 8u)
+         : ((e - 120u) / 2u);
+}
+
+#if defined(DATA_A_PTQ1_0)
+#define QUANT_K QUANT_K_PTQ1_0
+#define QUANT_R 1
+#define A_TYPE block_ptq1_0
+#define A_TYPE_PACKED32 block_ptq1_0_packed32
+#define DATA_A_QUANT_K
+#endif
+
 #define QUANT_K_TQ2_0 256
 
 // ternary (BitNet): 2-bit codes, w = (q - 1) * d; qs layout matches q2_K's
@@ -936,6 +972,15 @@ const int8_t kvalues_iq4nl_const[16] = {
     int8_t(1), int8_t(13), int8_t(25), int8_t(38), int8_t(53), int8_t(69), int8_t(89), int8_t(113)
 };
 
+#if defined(IQ4NL_USE_CONST_LUT) && !defined(KVALUES_IQ4NL_I8)
+const FLOAT_TYPE kvalues_iq4nl_flt[16] = {
+    FLOAT_TYPE(-127), FLOAT_TYPE(-104), FLOAT_TYPE(-83), FLOAT_TYPE(-65), FLOAT_TYPE(-49), FLOAT_TYPE(-35), FLOAT_TYPE(-22), FLOAT_TYPE(-10),
+    FLOAT_TYPE(1), FLOAT_TYPE(13), FLOAT_TYPE(25), FLOAT_TYPE(38), FLOAT_TYPE(53), FLOAT_TYPE(69), FLOAT_TYPE(89), FLOAT_TYPE(113)
+};
+
+void init_iq_shmem(uvec3 wgsize) {}
+#define IQ4NL_LOOKUP(idx) kvalues_iq4nl_flt[idx]
+#else
 #ifdef KVALUES_IQ4NL_I8
 shared int8_t kvalues_iq4nl[16];
 #else
@@ -956,6 +1001,7 @@ void init_iq_shmem(uvec3 wgsize)
     }
     barrier();
 }
+#define IQ4NL_LOOKUP(idx) FLOAT_TYPE(kvalues_iq4nl[idx])
 
 #ifdef KVALUES_IQ4NL_I8
 i32vec2 iq4nl_to_i8x8(uint32_t vui) {
@@ -966,6 +1012,7 @@ i32vec2 iq4nl_to_i8x8(uint32_t vui) {
         pack32(i8vec4(kvalues_iq4nl[i0.x], kvalues_iq4nl[i0.y], kvalues_iq4nl[i0.z], kvalues_iq4nl[i0.w])),
         pack32(i8vec4(kvalues_iq4nl[i1.x], kvalues_iq4nl[i1.y], kvalues_iq4nl[i1.z], kvalues_iq4nl[i1.w])));
 }
+#endif
 #endif
 #endif
 #endif

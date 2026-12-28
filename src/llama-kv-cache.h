@@ -232,6 +232,11 @@ public:
     // emplace the ubatch context into slot: [sinfo.idxs[0...ubatch.n_tokens - 1]]
     void apply_ubatch(const slot_info & sinfo, const llama_ubatch & ubatch);
 
+    // Tree speculation support (seq_id == 0)
+    void set_tree_spec(int32_t n_nodes, const int32_t * parents);
+    void clear_tree_spec();
+    bool commit_tree_path(int32_t n_keep, const int32_t * keep_node_ids);
+
     //
     // input API
     //
@@ -325,6 +330,13 @@ private:
 
     // env: LLAMA_KV_CACHE_DEBUG
     int debug = 0;
+
+    // Active / last tree speculation topology (seq_id == 0)
+    int32_t  tree_n_active = 0;
+    uint16_t tree_anc_active[16] = {};
+    mutable int32_t  last_tree_n = 0;
+    mutable uint32_t last_tree_cells[16] = {};
+    mutable uint16_t last_tree_anc[16] = {};
 
     // this is the SWA type of the cache - not to be confused with the model SWA type
     const llama_swa_type swa_type = LLAMA_SWA_TYPE_NONE;

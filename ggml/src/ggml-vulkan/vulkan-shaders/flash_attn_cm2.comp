@@ -50,6 +50,9 @@ layout(buffer_reference, std430, buffer_reference_align = 1) buffer decodeBufFA_
 
 #if !defined(BFLOAT16)
 float16_t faDecodeK(const decodeBufFA_K bl_in, const uint blockCoords[2], const uint coordInBlock[2]) {
+    // Workaround for Mesa decode_block_deref()/find_decode_deref(): emit an unreachable
+    // deref of bl_in with its declared decodeBufFA_K type (size = FaBlockBytesK) first.
+    if (coordInBlock[0] == 0xFFFFFFFFu) { return float16_t(bl_in.raw[0]); }
     switch (FaTypeK) {
         case GGML_TYPE_F32:  return dequantFuncF32 (decodeBufF32 (bl_in), blockCoords, coordInBlock);
         case GGML_TYPE_Q4_0: return dequantFuncQ4_0(decodeBufQ4_0(bl_in), blockCoords, coordInBlock);
@@ -64,6 +67,7 @@ float16_t faDecodeK(const decodeBufFA_K bl_in, const uint blockCoords[2], const 
 }
 
 float16_t faDecodeV(const decodeBufFA_V bl_in, const uint blockCoords[2], const uint coordInBlock[2]) {
+    if (coordInBlock[0] == 0xFFFFFFFFu) { return float16_t(bl_in.raw[0]); }
     switch (FaTypeV) {
         case GGML_TYPE_F32:  return dequantFuncF32 (decodeBufF32 (bl_in), blockCoords, coordInBlock);
         case GGML_TYPE_Q4_0: return dequantFuncQ4_0(decodeBufQ4_0(bl_in), blockCoords, coordInBlock);
@@ -79,6 +83,7 @@ float16_t faDecodeV(const decodeBufFA_V bl_in, const uint blockCoords[2], const 
 
 // V=4 vector decode for K/V; dispatches to per-format _v decoders.
 f16vec4 faDecodeKVector(const decodeBufFA_K bl_in, const uint blockCoords[2], const uint coordInBlock[2]) {
+    if (coordInBlock[0] == 0xFFFFFFFFu) { return f16vec4(float16_t(bl_in.raw[0])); }
     switch (FaTypeK) {
         case GGML_TYPE_F32: return f16vec4(decodeBufF32(bl_in).block);
         case GGML_TYPE_Q4_0: return dequantFuncQ4_0_v(decodeBufQ4_0(bl_in), blockCoords, coordInBlock);
@@ -92,6 +97,7 @@ f16vec4 faDecodeKVector(const decodeBufFA_K bl_in, const uint blockCoords[2], co
 }
 
 f16vec4 faDecodeVVector(const decodeBufFA_V bl_in, const uint blockCoords[2], const uint coordInBlock[2]) {
+    if (coordInBlock[0] == 0xFFFFFFFFu) { return f16vec4(float16_t(bl_in.raw[0])); }
     switch (FaTypeV) {
         case GGML_TYPE_F32: return f16vec4(decodeBufF32(bl_in).block);
         case GGML_TYPE_Q4_0: return dequantFuncQ4_0_v(decodeBufQ4_0(bl_in), blockCoords, coordInBlock);
@@ -132,6 +138,7 @@ layout (binding = 2) readonly buffer V16V4 {FLOAT_TYPEV4 data_v16v4[];};
 uint32_t g_k_off_elem, g_v_off_elem, g_m_off_elem;
 
 FLOAT_TYPE faGatherK(const decodeBufFA_K bl_in, const uint32_t blockCoords[2], const uint32_t coordInBlock[2]) {
+    if (coordInBlock[0] == 0xFFFFFFFFu) { return FLOAT_TYPE(bl_in.raw[0]); }
     uint r;
     if (!fa_kv_index(blockCoords[0], r)) { return FLOAT_TYPE(0.0); }
 #if !defined(BFLOAT16)
@@ -144,6 +151,7 @@ FLOAT_TYPE faGatherK(const decodeBufFA_K bl_in, const uint32_t blockCoords[2], c
 }
 
 FLOAT_TYPE faGatherV(const decodeBufFA_V bl_in, const uint32_t blockCoords[2], const uint32_t coordInBlock[2]) {
+    if (coordInBlock[0] == 0xFFFFFFFFu) { return FLOAT_TYPE(bl_in.raw[0]); }
     uint r;
     if (!fa_kv_index(blockCoords[0], r)) { return FLOAT_TYPE(0.0); }
 #if !defined(BFLOAT16)
@@ -157,6 +165,7 @@ FLOAT_TYPE faGatherV(const decodeBufFA_V bl_in, const uint32_t blockCoords[2], c
 
 #ifdef GL_NV_cooperative_matrix_decode_vector
 FLOAT_TYPEV4 faGatherKVector(const decodeBufFA_K bl_in, const uint32_t blockCoords[2], const uint32_t coordInBlock[2]) {
+    if (coordInBlock[0] == 0xFFFFFFFFu) { return FLOAT_TYPEV4(FLOAT_TYPE(bl_in.raw[0])); }
     uint r;
     if (!fa_kv_index(blockCoords[0], r)) { return FLOAT_TYPEV4(0.0); }
 #if !defined(BFLOAT16)
@@ -170,6 +179,7 @@ FLOAT_TYPEV4 faGatherKVector(const decodeBufFA_K bl_in, const uint32_t blockCoor
 }
 
 FLOAT_TYPEV4 faGatherVVector(const decodeBufFA_V bl_in, const uint32_t blockCoords[2], const uint32_t coordInBlock[2]) {
+    if (coordInBlock[0] == 0xFFFFFFFFu) { return FLOAT_TYPEV4(FLOAT_TYPE(bl_in.raw[0])); }
     uint r;
     if (!fa_kv_index(blockCoords[0], r)) { return FLOAT_TYPEV4(0.0); }
 #if !defined(BFLOAT16)

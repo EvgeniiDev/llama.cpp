@@ -57,6 +57,7 @@ const uint ALIGNED_K_TAIL = 2;
 uint mm_load_vec_a() {
     switch (MmTypeA) {
     case GGML_TYPE_Q1_0:
+    case GGML_TYPE_PTQ1_0:
     case GGML_TYPE_Q4_0:
     case GGML_TYPE_Q4_1:
     case GGML_TYPE_Q5_1:
@@ -97,6 +98,13 @@ layout (binding = 0) readonly buffer A_PACKED16 {A_TYPE_PACKED16 data_a_packed16
 #if defined(A_TYPE_PACKED32)
 layout (binding = 0) readonly buffer A_PACKED32 {A_TYPE_PACKED32 data_a_packed32[];};
 #endif
+#if defined(DATA_A_IQ4_XS)
+struct block_iq4_xs_hdr32 {
+    uvec2 hdr;
+    uint32_t qs[QUANT_K_IQ4_XS / 8];
+};
+layout (binding = 0) readonly buffer A_IQ4_XS_HDR32 {block_iq4_xs_hdr32 data_a_iq4_xs_hdr32[];};
+#endif
 #else
 // Unpacked struct aliases
 layout (binding = 0) readonly buffer BUF_Q1_0     { block_q1_0 data[];     } a_q1_0;
@@ -108,6 +116,7 @@ layout (binding = 0) readonly buffer BUF_Q5_K     { block_q5_K data[];     } a_q
 layout (binding = 0) readonly buffer BUF_Q6_K     { block_q6_K data[];     } a_q6_k;
 layout (binding = 0) readonly buffer BUF_TQ1_0    { block_tq1_0 data[];    } a_tq1_0;
 layout (binding = 0) readonly buffer BUF_TQ2_0    { block_tq2_0 data[];    } a_tq2_0;
+layout (binding = 0) readonly buffer BUF_PTQ1_0   { block_ptq1_0 data[];   } a_ptq1_0;
 // Packed16 aliases
 layout (binding = 0) readonly buffer BUF_Q4_0_P16   { block_q4_0_packed16 data[];   } a_q4_0_p16;
 layout (binding = 0) readonly buffer BUF_Q5_0_P16   { block_q5_0_packed16 data[];   } a_q5_0_p16;
@@ -120,6 +129,7 @@ layout (binding = 0) readonly buffer BUF_Q5_1_P32   { block_q5_1_packed32 data[]
 layout (binding = 0) readonly buffer BUF_Q2_K_P32   { block_q2_K_packed32 data[];   } a_q2_k_p32;
 layout (binding = 0) readonly buffer BUF_Q4_K_P32   { block_q4_K_packed32 data[];   } a_q4_k_p32;
 layout (binding = 0) readonly buffer BUF_Q5_K_P32   { block_q5_K_packed32 data[];   } a_q5_k_p32;
+layout (binding = 0) readonly buffer BUF_PTQ1_0_P32 { block_ptq1_0_packed32 data[]; } a_ptq1_0_p32;
 #endif
 
 layout (binding = 1) readonly buffer B {B_TYPE data_b[];};
@@ -411,7 +421,9 @@ void main() {
 #if !defined(MUL_MAT_ID)
             load_b_to_shmem(pos_b, loadr_b, loadc_b + l, ic * BN + loadc_b + l, block, end_k);
 #else
-            load_b_to_shmem(pos_b, loadr_b, loadc_b + l, ic, _ne1, block, end_k);
+            if (loadc_b + l < _ne1) {
+                load_b_to_shmem(pos_b, loadr_b, loadc_b + l, ic, _ne1, block, end_k);
+            }
 #endif
         }
         #ifdef MUL_MAT_ID
@@ -433,9 +445,15 @@ void main() {
                 coopMatLoad(cache_a, buf_a, a_shmem_index(warp_r * WM + cm_row * TM, i / 2), a_shmem_stride(), gl_CooperativeMatrixLayoutRowMajor);
 
                 [[unroll]] for (uint cm_col = 0; cm_col < cms_per_col; cm_col++) {
+#ifdef MUL_MAT_ID
+                    if (warp_c * WN + cm_col * TN < _ne1) {
+#endif
                     coopMatLoad(cache_b, buf_b, (warp_c * WN + cm_col * TN) * SHMEM_STRIDE + i / 2, SHMEM_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
 
                     sums[cm_col * cms_per_row + cm_row] = coopMatMulAdd(cache_a, cache_b, sums[cm_col * cms_per_row + cm_row]);
+#ifdef MUL_MAT_ID
+                    }
+#endif
                 }
             }
         }
@@ -515,22 +533,30 @@ void main() {
 
 #ifdef COOPMAT
 #ifdef MUL_MAT_ID
-    [[unroll]] for (uint cm_row = 0; cm_row < cms_per_row; cm_row++) {
-        [[unroll]] for (uint cm_col = 0; cm_col < cms_per_col; cm_col++) {
-            coopMatStore(sums[cm_col * cms_per_row + cm_row], coopmat_stage, warp_i * TM * TN, TM, gl_CooperativeMatrixLayoutColumnMajor);
-
-            barrier();
-            [[unroll]] for (uint col = 0; col < TN; col += storestride) {
+    [[unroll]] for (uint cm_col = 0; cm_col < cms_per_col; cm_col++) {
+        if (dc + cm_col * TN < _ne1) {
+            uint col_base[(TN + storestride - 1) / storestride];
+            [[unroll]] for (uint col = 0, ci = 0; col < TN; col += storestride, ci++) {
                 const uint row_i = dc + cm_col * TN + col + store_c;
                 if (row_i >= _ne1) break;
 
                 const u16vec2 row_idx = row_ids[row_i - ic * BN];
-
-                if (dr + cm_row * TM + store_r < p.M) {
-                    data_d[row_idx.y * p.batch_stride_d + row_idx.x * p.stride_d + dr + cm_row * TM + store_r] = D_TYPE(coopmat_stage[warp_i * TM * TN + (col + store_c) * TM + store_r]);
-                }
+                col_base[ci] = row_idx.y * p.batch_stride_d + row_idx.x * p.stride_d + dr + store_r;
             }
-            barrier();
+            [[unroll]] for (uint cm_row = 0; cm_row < cms_per_row; cm_row++) {
+                coopMatStore(sums[cm_col * cms_per_row + cm_row], coopmat_stage, warp_i * TM * TN, TM, gl_CooperativeMatrixLayoutColumnMajor);
+
+                controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
+                if (dr + cm_row * TM + store_r < p.M) {
+                    [[unroll]] for (uint col = 0, ci = 0; col < TN; col += storestride, ci++) {
+                        const uint row_i = dc + cm_col * TN + col + store_c;
+                        if (row_i >= _ne1) break;
+
+                        data_d[col_base[ci] + cm_row * TM] = D_TYPE(coopmat_stage[warp_i * TM * TN + (col + store_c) * TM + store_r]);
+                    }
+                }
+                controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
+            }
         }
     }
 #else

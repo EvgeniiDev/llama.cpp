@@ -319,9 +319,10 @@ void load_a_to_shmem(const uint pos_a, const uint row, const uint col, const uin
     const uint ib32 = (idx % 32) / 4;
     const uint iq = 4 * ib32 + (idx % 4);
 
-    const uint sl = (data_a[ib].scales_l[ib32/2] >> (4 * (ib32 & 1))) & 0xF;
-    const uint sh = ((data_a[ib].scales_h) >> (2 * ib32)) & 3;
-    const float d = float(data_a[ib].d);
+    const uvec2 hdr = data_a_iq4_xs_hdr32[ib].hdr;
+    const float d = unpackHalf2x16(hdr.x).x;
+    const uint sh = (hdr.x >> (16u + 2u * ib32)) & 3u;
+    const uint sl = (hdr.y >> (4u * ib32)) & 0xFu;
     const float dl = d * float(int(sl | (sh << 4)) - 32);
     const uint vui = uint(data_a_packed32[ib].qs[iq]);
 
@@ -688,6 +689,56 @@ void load_a_to_shmem(const uint pos_a, const uint row, const uint col, const uin
 
         const uint k_pair = row * mm_load_vec_a() / 2;
         store_a(col, k_pair, FLOAT_TYPEV2(v.xy));
+    } else if (MmTypeA == GGML_TYPE_PTQ1_0) {
+        const uint idx = pos_a + col * p.stride_a / mm_load_vec_a() + row;
+        const uint k_pair = row * mm_load_vec_a() / 2;
+
+        const uint ib = idx >> 4u;                         // 8 values per idx (16 octets per 128-weight block)
+        const uint o  = idx & 15u;                         // octet 0..15 within block
+
+        // Branchless octet load (parallel q32_0/q32_1/qh_d hides memory latency -> 9.0 TFLOPS on Apple M5)
+        const uint q_base = (o < 10u) ? ((o & 1u) << 1u) : 4u;
+        const uint q32_0  = a_ptq1_0_p32.data[ib].qs[q_base];
+        const uint q32_1  = a_ptq1_0_p32.data[ib].qs[q_base + 1u];
+        const uint qh_d   = a_ptq1_0_p32.data[ib].qh_d;
+
+        const bool is_qh  = (o == 15u);
+        const uint qh_dup = (qh_d & 0xFFFFu) | ((qh_d & 0xFFFFu) << 16u);
+        const uint r0 = is_qh ? qh_dup : q32_0;
+        const uint r1 = is_qh ? qh_dup : q32_1;
+
+        const uint POW3_PACKED = (1u << 28) | (3u << 21) | (9u << 14) | (27u << 7) | 81u;
+        const uint dig = (o < 10u) ? (o >> 1u) : min(o - 10u, 4u);
+        const uint16_t p3_s = uint16_t((POW3_PACKED >> (7u * (4u - dig))) & 0x7Fu);
+        const u16vec4 p3_0 = is_qh ? u16vec4(uint16_t(1), uint16_t(1), uint16_t(3), uint16_t(3)) : u16vec4(p3_s);
+        const u16vec4 p3_1 = is_qh ? u16vec4(uint16_t(9), uint16_t(9), uint16_t(27), uint16_t(27)) : u16vec4(p3_s);
+
+        const FLOAT_TYPE d = FLOAT_TYPE(unpackHalf2x16(qh_d).y);
+#ifdef FLOAT16
+        // 16-bit 0x3C00: 0 int->float converts! w in {1.0, 1.5, 2.0}, fma(w, 2*d, -3*d) == d*(t - 1)
+        const FLOAT_TYPEV2 d2  = FLOAT_TYPEV2(d + d);
+        const FLOAT_TYPEV2 m3d = FLOAT_TYPEV2(FLOAT_TYPE(-3.0) * d);
+
+        const u16vec4 q0 = ((u16vec4(unpack8(r0)) * p3_0) & uint16_t(255)) * uint16_t(3);
+        const f16vec4 w0 = uint16BitsToFloat16(uint16_t(0x3C00) + ((q0 & uint16_t(0x0300)) << uint16_t(1)));
+        store_a(col, k_pair,     fma(FLOAT_TYPEV2(w0.xy), d2, m3d));
+        store_a(col, k_pair + 1, fma(FLOAT_TYPEV2(w0.zw), d2, m3d));
+
+        const u16vec4 q1 = ((u16vec4(unpack8(r1)) * p3_1) & uint16_t(255)) * uint16_t(3);
+        const f16vec4 w1 = uint16BitsToFloat16(uint16_t(0x3C00) + ((q1 & uint16_t(0x0300)) << uint16_t(1)));
+        store_a(col, k_pair + 2, fma(FLOAT_TYPEV2(w1.xy), d2, m3d));
+        store_a(col, k_pair + 3, fma(FLOAT_TYPEV2(w1.zw), d2, m3d));
+#else
+        const FLOAT_TYPEV2 d2 = FLOAT_TYPEV2(d);
+        const FLOAT_TYPEV2 md2 = FLOAT_TYPEV2(-d);
+        const u16vec4 t0 = (((u16vec4(unpack8(r0)) * p3_0) & uint16_t(255)) * uint16_t(3)) >> uint16_t(8);
+        const u16vec4 t1 = (((u16vec4(unpack8(r1)) * p3_1) & uint16_t(255)) * uint16_t(3)) >> uint16_t(8);
+
+        store_a(col, k_pair,     fma(FLOAT_TYPEV2(t0.xy), d2, md2));
+        store_a(col, k_pair + 1, fma(FLOAT_TYPEV2(t0.zw), d2, md2));
+        store_a(col, k_pair + 2, fma(FLOAT_TYPEV2(t1.xy), d2, md2));
+        store_a(col, k_pair + 3, fma(FLOAT_TYPEV2(t1.zw), d2, md2));
+#endif
     } else if (MmTypeA == GGML_TYPE_TQ2_0) {
         const uint idx = pos_a + col * p.stride_a / mm_load_vec_a() + row;
 
@@ -751,8 +802,12 @@ void load_b_to_shmem(const uint pos_b, const uint row, const uint col, const uin
 }
 #else
 void load_b_to_shmem(const uint pos_b, const uint row, const uint col, const uint ic, const uint _ne1, const uint block, const uint end_k) {
+    const uint row_i = ic * BN + col;
 #if LOAD_VEC_B == 8
     if (ALIGNED != 0) {
+        if (row_i >= _ne1) {
+            return;
+        }
         // Not supported for b_type bf16 because bf16mat2x4 does not exist
         const u16vec2 row_idx = row_ids[col];
         const uint idx = pos_b + row_idx.y * p.batch_stride_b / LOAD_VEC_B + (row_idx.x % p.ne11) * p.stride_b / LOAD_VEC_B + row;
@@ -766,6 +821,9 @@ void load_b_to_shmem(const uint pos_b, const uint row, const uint col, const uin
     }
 #elif LOAD_VEC_B == 4
     if (ALIGNED != 0) {
+        if (row_i >= _ne1) {
+            return;
+        }
         const u16vec2 row_idx = row_ids[col];
         const uint idx = pos_b + row_idx.y * p.batch_stride_b / LOAD_VEC_B + (row_idx.x % p.ne11) * p.stride_b / LOAD_VEC_B + row;
         const uint buf_idx = col * SHMEM_STRIDE + row * LOAD_VEC_B / 2;
@@ -779,7 +837,6 @@ void load_b_to_shmem(const uint pos_b, const uint row, const uint col, const uin
         return;
     }
 #endif
-    const uint row_i = ic * BN + col;
     const uint buf_idx = col * SHMEM_STRIDE + row;
     if (row_i < _ne1 && block + row * 2 + 1 < end_k) {
         const u16vec2 row_idx = row_ids[col];

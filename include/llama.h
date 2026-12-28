@@ -608,10 +608,27 @@ extern "C" {
         int32_t                    expert; // the expert of w
         void                     * dst;    // w->nb[2] bytes the host writes: device memory, or host staging (llama_moe_cache_fill_staged)
     };
-    // async == false: fills every slot, after the fills started before, and returns when all are done (n_fills may be 0)
+    // async == false: fills every slot, after the fills started before, and returns when all are done (n_fills may be 0).
+    //                 When combined with a cancel callback, fills[] may contain a sentinel entry { nullptr, prefetch_stride, nullptr }
+    //                 splitting leading synchronous fills from trailing expert-major async prefetch fills launched in one dispatch;
+    //                 the call returns as soon as the synchronous prefix finishes while the prefetch suffix continues in the background.
     // async == true: starts filling and returns at once, the fills array is valid only during the call;
-    //                the device reads none of these slots until a later call with async == false returns
+    //                the device reads none of these slots until a later call with async == false returns.
+    //                A leading sentinel { nullptr, 1, nullptr } requests stride-1 parallel execution of
+    //                individual projection fills (used for two-wave miss overlap).
     typedef void (*llama_moe_cache_fill_fn)(void * user_data, const struct llama_moe_cache_fill * fills, size_t n_fills, bool async);
+    // Cancels unstarted async prefetch expert groups and aborts remaining projections of in-flight
+    // groups. Writes the number of completed projections (0..group_stride) to completed_out[g]:
+    // group_stride means all projections finished cleanly, 1..group_stride-1 means projections
+    // [0..completed_out[g]-1] finished before abort, 0 means unstarted/aborted. Returns entries written
+    // (or SIZE_MAX if the async batch already completed before another fill ran).
+    typedef size_t (*llama_moe_cache_fill_cancel_fn)(
+        void * user_data,
+        size_t group_stride,
+        const int32_t * keep_ids,
+        size_t n_keep,
+        uint8_t * completed_out,
+        size_t max_groups);
     // [EXPERIMENTAL] fill the MoE cache misses with fn instead of uploading them from w->data: in place for a device
     // whose memory the host writes directly (unified memory); elsewhere staged, dst being host memory the cache
     // uploads to the device after the synchronous fill (the async fills of the read-ahead stay in place only)
@@ -619,6 +636,7 @@ extern "C" {
     // which a staging's start is given; 0 or 1 for any
     // returns false if the context has no MoE cache
     LLAMA_API bool llama_set_moe_cache_fill(struct llama_context * ctx, llama_moe_cache_fill_fn fn, void * user_data, size_t dst_align);
+    LLAMA_API bool llama_set_moe_cache_fill_cancel(struct llama_context * ctx, llama_moe_cache_fill_cancel_fn fn);
     // [EXPERIMENTAL] true where a fill function is set and a cache device's misses are staged, not filled in place
     LLAMA_API bool llama_moe_cache_fill_staged(const struct llama_context * ctx);
     // fill the MoE cache's free slots with these experts, each (layer << 16) | expert, in the order given (the hottest
@@ -745,6 +763,9 @@ extern "C" {
     LLAMA_API const int32_t * llama_model_target_layer_ids  (const struct llama_model * model);
     // returns the number of extracted layers from target model
     LLAMA_API uint32_t        llama_model_target_layer_ids_n(const struct llama_model * model);
+
+    // pre-prefetch per-layer embedding (PLE) n-gram rows for `tok` preceded by `hist[0..n_hist-1]`
+    LLAMA_API void llama_model_prefetch_ple(const struct llama_model * model, const llama_token * hist, int32_t n_hist, llama_token tok);
 
     //
     // Adapters
@@ -1193,6 +1214,30 @@ extern "C" {
     // returns NULL for invalid ids.
     LLAMA_API float * llama_get_logits_ith(struct llama_context * ctx, int32_t i);
 
+    // GPU MTP draft top-K fast path: read up to k top (token_id, prob) pairs sorted descending
+    // for output row i. Returns the count written (<= k), or 0 if GPU top-K was not active.
+    LLAMA_API int32_t llama_get_draft_topk_ith(
+            struct llama_context * ctx,
+            int32_t i,
+            llama_token * ids_out,
+            float * probs_out,
+            int32_t k);
+
+    // Configure tree topology for the next llama_decode() call on ctx (auto-cleared after decode).
+    // n_nodes in [2, 16]; parents[0] == -1, 0 <= parents[i] < i for i >= 1.
+    LLAMA_API void llama_set_tree_spec(
+            struct llama_context * ctx,
+            int32_t n_nodes,
+            const int32_t * parents);
+
+    // Commit the winning root-to-leaf path from the just-finished tree verify decode.
+    // keep_node_ids[0..n_keep-1] are node indices in [0, n_nodes-1] with keep_node_ids[0] == 0.
+    // Deletes rejected KV cells (zero KV copy) and records the winning path for GDN/conv rs_replay.
+    LLAMA_API bool llama_commit_tree_path(
+            struct llama_context * ctx,
+            int32_t n_keep,
+            const int32_t * keep_node_ids);
+
     // Get all output token embeddings.
     // when pooling_type == LLAMA_POOLING_TYPE_NONE or when using a generative model,
     // the embeddings for which llama_batch.logits[i] != 0 are stored contiguously
@@ -1258,6 +1303,8 @@ extern "C" {
     // Copy rows of the h_nextn device buffer to or from host memory, ordered after the last decode and its readers
     LLAMA_API bool llama_get_embeddings_nextn_rows(struct llama_context * ctx, int64_t row0, int64_t n_rows, float * out);
     LLAMA_API bool llama_set_embeddings_nextn_rows(struct llama_context * ctx, int64_t row0, int64_t n_rows, const float * data);
+    // Copy rows within the h_nextn device buffer on device without a host round-trip
+    LLAMA_API bool llama_copy_embeddings_nextn_rows(struct llama_context * ctx, int64_t src_row, int64_t dst_row, int64_t n_rows);
 
     // Read the state rows of batches (see llama_batch_ext_set_embd_state_row()) from the h_nextn device buffer of ctx_src.
     // Returns whether decode accepts batches with state rows.

@@ -7,6 +7,7 @@
 #include "llama-batch.h"
 #include "llama-io.h"
 #include "llama-memory.h"
+#include "llama-memory-hybrid.h"
 #include "llama-mmap.h"
 #include "llama-model.h"
 #include "llama-moe-cache.h"
@@ -1318,6 +1319,10 @@ bool llama_context::set_moe_cache_fill(llama_moe_cache_fill_fn fn, void * user_d
     return moe_cache != nullptr && moe_cache->set_fill(fn, user_data, dst_align);
 }
 
+bool llama_context::set_moe_cache_fill_cancel(llama_moe_cache_fill_cancel_fn fn) {
+    return moe_cache != nullptr && moe_cache->set_fill_cancel(fn);
+}
+
 bool llama_context::moe_cache_fill_staged() const {
     return moe_cache != nullptr && moe_cache->fills_staged();
 }
@@ -1465,6 +1470,85 @@ float * llama_context::get_logits_ith(int32_t i) {
         return nullptr;
 #endif
     }
+}
+
+int32_t llama_context::get_draft_topk_ith(int32_t i, llama_token * ids_out, float * probs_out, int32_t k) {
+    output_reorder();
+
+    if (!draft_topk_valid || draft_topk_k <= 0 || !draft_topk_ids.data || !draft_topk_probs.data ||
+            !ids_out || !probs_out || k <= 0) {
+        return 0;
+    }
+
+    int64_t j = -1;
+    try {
+        j = output_resolve_row(i);
+    } catch (const std::exception &) {
+        return 0;
+    }
+
+    if (!mtp_d2t_host_ready) {
+        if (!model.mtp_d2t) {
+            return 0;
+        }
+        const int64_t n_d2t = model.mtp_d2t->ne[0];
+        mtp_d2t_host.resize((size_t) n_d2t);
+        ggml_backend_tensor_get(model.mtp_d2t, mtp_d2t_host.data(), 0, (size_t) n_d2t * sizeof(int32_t));
+        mtp_d2t_host_ready = true;
+    }
+
+    const int32_t n_src = std::min<int32_t>(draft_topk_k, 16);
+    std::pair<float, llama_token> items[16];
+    const int32_t * ids_row   = draft_topk_ids.data   + j * draft_topk_k;
+    const float   * probs_row = draft_topk_probs.data + j * draft_topk_k;
+    const int32_t n_d2t = (int32_t) mtp_d2t_host.size();
+    int32_t n_valid = 0;
+    for (int32_t t = 0; t < n_src; ++t) {
+        const int32_t di = ids_row[t];
+        if (di < 0 || di >= n_d2t) {
+            continue;
+        }
+        items[n_valid++] = { probs_row[t], mtp_d2t_host[(size_t) di] };
+    }
+    // ggml_top_k does not guarantee descending order
+    std::sort(items, items + n_valid, [](const auto & a, const auto & b) {
+        return a.first > b.first;
+    });
+
+    const int32_t n_out = std::min(k, n_valid);
+    for (int32_t t = 0; t < n_out; ++t) {
+        probs_out[t] = items[t].first;
+        ids_out[t]   = items[t].second;
+    }
+    return n_out;
+}
+
+void llama_context::set_tree_spec(int32_t n_nodes, const int32_t * parents) {
+    if (n_nodes < 2 || n_nodes > 16 || parents == nullptr || parents[0] != -1) {
+        tree_spec_n = 0;
+        return;
+    }
+    for (int32_t i = 1; i < n_nodes; ++i) {
+        if (parents[i] < 0 || parents[i] >= i) {
+            tree_spec_n = 0;
+            return;
+        }
+    }
+    tree_spec_n = n_nodes;
+    for (int32_t i = 0; i < n_nodes; ++i) {
+        tree_spec_parents[i] = parents[i];
+    }
+    for (int32_t i = n_nodes; i < 16; ++i) {
+        tree_spec_parents[i] = -1;
+    }
+}
+
+bool llama_context::commit_tree_path(int32_t n_keep, const int32_t * keep_node_ids) {
+    auto * mem_hybrid = dynamic_cast<llama_memory_hybrid *>(memory.get());
+    if (!mem_hybrid) {
+        return false;
+    }
+    return mem_hybrid->commit_tree_path(n_keep, keep_node_ids);
 }
 
 float * llama_context::get_embeddings() {
@@ -1948,7 +2032,9 @@ bool llama_context::h_nextn_dev_alloc() {
     };
     ctx_h_nextn_dev.reset(ggml_init(params));
 
-    h_nextn_dev = ggml_new_tensor_2d(ctx_h_nextn_dev.get(), GGML_TYPE_F32, model.hparams.n_embd_nextn(), cparams.n_batch + cparams.n_seq_max);
+    // Reserve at least 8 tail rows so multi-branch MTP tree drafting (up to 4 seqs) never collides with pending rows
+    const uint32_t n_tail_rows = std::max<uint32_t>(cparams.n_seq_max, 8);
+    h_nextn_dev = ggml_new_tensor_2d(ctx_h_nextn_dev.get(), GGML_TYPE_F32, model.hparams.n_embd_nextn(), cparams.n_batch + n_tail_rows);
     ggml_set_name(h_nextn_dev, "h_nextn_dev");
 
     buf_h_nextn_dev.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx_h_nextn_dev.get(), ggml_backend_dev_buffer_type(h_nextn_dev_dev)));
@@ -2009,6 +2095,31 @@ bool llama_context::set_h_nextn_rows(int64_t row0, int64_t n_rows, const float *
         ggml_backend_event_synchronize(ev_h_nextn_read.get());
     }
     ggml_backend_tensor_set(h_nextn_dev, data, row0*h_nextn_dev->nb[1], n_rows*h_nextn_dev->nb[1]);
+    return true;
+}
+
+bool llama_context::copy_h_nextn_rows(int64_t src_row, int64_t dst_row, int64_t n_rows) {
+    if (h_nextn_dev == nullptr || h_nextn_backend == nullptr ||
+        src_row < 0 || dst_row < 0 || n_rows < 0 ||
+        src_row + n_rows > h_nextn_dev->ne[1] || dst_row + n_rows > h_nextn_dev->ne[1]) {
+        return false;
+    }
+    if (n_rows == 0 || src_row == dst_row) {
+        return true;
+    }
+    ggml_tensor src_view = *h_nextn_dev;
+    src_view.ne[1]     = n_rows;
+    src_view.view_src  = h_nextn_dev;
+    src_view.view_offs = (size_t) src_row * h_nextn_dev->nb[1];
+    src_view.data      = (char *) h_nextn_dev->data + src_view.view_offs;
+
+    ggml_tensor dst_view = *h_nextn_dev;
+    dst_view.ne[1]     = n_rows;
+    dst_view.view_src  = h_nextn_dev;
+    dst_view.view_offs = (size_t) dst_row * h_nextn_dev->nb[1];
+    dst_view.data      = (char *) h_nextn_dev->data + dst_view.view_offs;
+
+    ggml_backend_tensor_copy_async(h_nextn_backend, h_nextn_backend, &src_view, &dst_view);
     return true;
 }
 
@@ -2592,7 +2703,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         }
     }
 
-    if (!balloc->init(batch_inp, vocab, output_all)) {
+    if (!balloc->init(batch_inp, vocab, output_all, tree_spec_n >= 2)) {
         LLAMA_LOG_ERROR("%s: failed to initialize batch\n", __func__);
         return -1;
     }
@@ -2656,6 +2767,29 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
     // handle any pending shifts/copies
     memory_update(false);
+
+    draft_topk_valid = false;
+    draft_topk_k     = 0;
+
+    auto * mem_hybrid_tree = dynamic_cast<llama_memory_hybrid *>(memory.get());
+    struct tree_spec_guard {
+        int32_t & tree_n;
+        llama_memory_hybrid * mem;
+        ~tree_spec_guard() {
+            tree_n = 0;
+            if (mem) {
+                mem->clear_tree_spec();
+            }
+        }
+    } tree_guard { tree_spec_n, mem_hybrid_tree };
+
+    if (tree_spec_n >= 2) {
+        if (mem_hybrid_tree) {
+            mem_hybrid_tree->set_tree_spec(tree_spec_n, tree_spec_parents);
+        } else {
+            tree_spec_n = 0;
+        }
+    }
 
     llama_memory_context_ptr mctx;
 
@@ -2809,9 +2943,11 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         //    ggml_graph_dump_dot(gf, NULL, "llama.dot");
         //}
 
-        auto * t_logits  = res->get_logits();
-        auto * t_embd    = cparams.embeddings       ? res->get_embd()     : nullptr;
-        auto * t_h_nextn = cparams.embeddings_nextn ? res->get_h_nextn()  : nullptr;
+        auto * t_logits           = res->get_logits();
+        auto * t_draft_topk_ids   = res->get_draft_topk_ids();
+        auto * t_draft_topk_probs = res->get_draft_topk_probs();
+        auto * t_embd             = cparams.embeddings       ? res->get_embd()     : nullptr;
+        auto * t_h_nextn          = cparams.embeddings_nextn ? res->get_h_nextn()  : nullptr;
 
         if (t_embd && res->get_embd_pooled()) {
             t_embd = res->get_embd_pooled();
@@ -2819,8 +2955,26 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
         auto * t_embd_span = cparams.embeddings && ubatch.span ? res->get_embd_span() : nullptr;
 
-        // extract logits
-        if (logits.data && t_logits && n_outputs > 0 && needs_raw_logits(ubatch, sampling.samplers)) {
+        // extract GPU MTP draft top-K (skips full 1 MB logits copy)
+        if (t_draft_topk_ids && t_draft_topk_probs && n_outputs > 0 &&
+                draft_topk_ids.data && draft_topk_probs.data) {
+            const int32_t k = (int32_t) t_draft_topk_ids->ne[0];
+            GGML_ASSERT(k > 0);
+            GGML_ASSERT(n_outputs_prev + n_outputs <= n_outputs_all);
+            GGML_ASSERT((n_outputs_prev + n_outputs) * k <= (int64_t) draft_topk_ids.size);
+            GGML_ASSERT((n_outputs_prev + n_outputs) * k <= (int64_t) draft_topk_probs.size);
+
+            ggml_backend_t backend_ids   = ggml_backend_sched_get_tensor_backend(sched.get(), t_draft_topk_ids);
+            ggml_backend_t backend_probs = ggml_backend_sched_get_tensor_backend(sched.get(), t_draft_topk_probs);
+            GGML_ASSERT(backend_ids != nullptr && backend_probs != nullptr);
+
+            ggml_backend_tensor_get_async(backend_ids,   t_draft_topk_ids,
+                    draft_topk_ids.data   + n_outputs_prev * k, 0, (size_t) n_outputs * k * sizeof(int32_t));
+            ggml_backend_tensor_get_async(backend_probs, t_draft_topk_probs,
+                    draft_topk_probs.data + n_outputs_prev * k, 0, (size_t) n_outputs * k * sizeof(float));
+            draft_topk_k     = k;
+            draft_topk_valid = true;
+        } else if (logits.data && t_logits && n_outputs > 0 && needs_raw_logits(ubatch, sampling.samplers)) {
             ggml_backend_t backend_res = ggml_backend_sched_get_tensor_backend(sched.get(), t_logits);
             GGML_ASSERT(backend_res != nullptr);
             GGML_ASSERT(logits.data != nullptr);
@@ -3051,9 +3205,12 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
     size_t backend_token_count = 0;
     size_t embd_layer_inp_float_count = 0;
 
-    logits.size     = has_logits     ? n_vocab*n_outputs_max     : 0;
-    embd.size       = has_embd       ? n_embd_out*n_outputs_max  : 0;
-    embd_nextn.size = has_embd_nextn ? n_embd_nextn*n_outputs_max : 0;
+    const bool has_draft_topk = model.mtp_d2t != nullptr;
+    logits.size           = has_logits     ? n_vocab*n_outputs_max     : 0;
+    embd.size             = has_embd       ? n_embd_out*n_outputs_max  : 0;
+    embd_nextn.size       = has_embd_nextn ? n_embd_nextn*n_outputs_max : 0;
+    draft_topk_ids.size   = has_draft_topk ? (size_t) 4 * n_outputs_max : 0;
+    draft_topk_probs.size = has_draft_topk ? (size_t) 4 * n_outputs_max : 0;
 
     if (has_embd_nextn && !cparams.embeddings_nextn_masked) {
         // unmasked: nextn row exists for every token in the batch, not just
@@ -3081,8 +3238,9 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
 
     const size_t prev_size = buf_output ? ggml_backend_buffer_get_size(buf_output.get()) : 0;
     const size_t new_size  =
-        (logits.size + embd.size + embd_nextn.size + embd_layer_inp_float_count + backend_float_count) * sizeof(float) +
-        (                                                                         backend_token_count) * sizeof(llama_token);
+        (logits.size + embd.size + embd_nextn.size + draft_topk_probs.size + embd_layer_inp_float_count + backend_float_count) * sizeof(float) +
+        (draft_topk_ids.size) * sizeof(int32_t) +
+        (backend_token_count) * sizeof(llama_token);
 
     // alloc only when more than the current capacity is required
     // TODO: also consider shrinking the buffer
@@ -3097,6 +3255,8 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
             // TODO: not needed?
             buf_output = nullptr;
             logits.data = nullptr;
+            draft_topk_ids.data = nullptr;
+            draft_topk_probs.data = nullptr;
             embd.data = nullptr;
             embd_nextn.data = nullptr;
             for (auto & layer_inp : embd_layer_inp) {
@@ -3126,6 +3286,12 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
 
     logits = has_logits ? buffer_view<float>{output_base, logits.size} : buffer_view<float>{nullptr, 0};
     offset += logits.size * sizeof(float);
+
+    draft_topk_ids = has_draft_topk ? buffer_view<int32_t>{(int32_t *) (base + offset), draft_topk_ids.size} : buffer_view<int32_t>{nullptr, 0};
+    offset += draft_topk_ids.size * sizeof(int32_t);
+
+    draft_topk_probs = has_draft_topk ? buffer_view<float>{(float *) (base + offset), draft_topk_probs.size} : buffer_view<float>{nullptr, 0};
+    offset += draft_topk_probs.size * sizeof(float);
 
     embd = has_embd ? buffer_view<float>{(float *) (base + offset), embd.size} : buffer_view<float>{nullptr, 0};
     offset += embd.size * sizeof(float);
@@ -3237,6 +3403,14 @@ void llama_context::output_reorder() {
         if (logits.size > 0) {
             for (uint64_t k = 0; k < n_vocab; k++) {
                 std::swap(logits.data[i0*n_vocab + k], logits.data[i1*n_vocab + k]);
+            }
+        }
+
+        if (draft_topk_valid && draft_topk_k > 0 && draft_topk_ids.size > 0 && draft_topk_probs.size > 0) {
+            const uint64_t k = (uint64_t) draft_topk_k;
+            for (uint64_t t = 0; t < k; ++t) {
+                std::swap(draft_topk_ids.data[i0*k + t],   draft_topk_ids.data[i1*k + t]);
+                std::swap(draft_topk_probs.data[i0*k + t], draft_topk_probs.data[i1*k + t]);
             }
         }
 
@@ -3488,7 +3662,7 @@ llm_graph_params llama_context::graph_params(
                       const llama_ubatch & ubatch,
             const llama_memory_context_i * mctx,
                           llm_graph_type   gtype) const {
-    return {
+    llm_graph_params p = {
         /*.model       =*/ &model,
         /*.cparams     =*/ cparams,
         /*.ubatch      =*/ ubatch,
@@ -3505,11 +3679,17 @@ llm_graph_params llama_context::graph_params(
         /*.h_nextn_dev   =*/ cparams.embeddings_nextn_dev ? h_nextn_dev : nullptr,
         /*.h_nextn_src   =*/ supports_state_row() ? cparams.ctx_state_src->get_h_nextn_dev() : nullptr,
         /*.w_scales    =*/ &model.w_scales,
+        /*.tree_n      =*/ tree_spec_n,
+        /*.tree_parents=*/ { -1 },
         /*.samplers    =*/ sampling.samplers,
         /*.n_outputs   =*/ n_outputs,
         /*.cb          =*/ graph_get_cb(),
         /*.res         =*/ res,
     };
+    for (int32_t i = 0; i < 16; ++i) {
+        p.tree_parents[i] = tree_spec_parents[i];
+    }
+    return p;
 }
 
 void llama_context::sched_graph_realloc(ggml_backend_sched_t sched, ggml_cgraph * gf, bool backend_ids_changed, bool graph_size_changed, void * user_data) {
@@ -3604,28 +3784,57 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
     const int64_t n_expert    = src->ne[2];
     const size_t  expert_size = src->nb[2];
 
-    if (ids != st.ids || (int64_t) st.used.size() != n_expert) {
-        st.ids_data.resize(ggml_nbytes(ids)/sizeof(int32_t));
-        ggml_backend_tensor_get_async(backend, ids, st.ids_data.data(), 0, ggml_nbytes(ids));
-        ggml_backend_synchronize(backend);
-        st.n_ids_reads++;
-        st.t_ids += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_start).count();
+    // where dst is device memory the host writes, the experts not in the MoE cache are filled into it on the cache's
+    // fill lanes, all at once below, instead of being uploaded one range at a time from the host weights
+    const bool fill = lctx->moe_cache && lctx->moe_cache->can_fill_experts(backend, src, dst);
 
-        st.used.assign(n_expert, false);
-        for (int64_t i1 = 0; i1 < ids->ne[1]; i1++) {
-            for (int64_t i0 = 0; i0 < ids->ne[0]; i0++) {
-                const int32_t id = st.ids_data[i1*ids->nb[1]/sizeof(int32_t) + i0*ids->nb[0]/sizeof(int32_t)];
-                GGML_ASSERT(id >= 0 && id < n_expert);
-                st.used[id] = true;
+    static const int64_t prefill_all_experts_min = []() -> int64_t {
+        const char * env = std::getenv("BMOE_PREFILL_ALL_EXPERTS_MIN");
+        if (!env || !*env) {
+            return 0;
+        }
+        char * end = nullptr;
+        const long long v = std::strtoll(env, &end, 10);
+        if (end == env || v < 0) {
+            return 0;
+        }
+        return (int64_t) v;
+    }();
+
+    if (ids != st.ids || (int64_t) st.used.size() != n_expert) {
+        if (fill && prefill_all_experts_min > 0 && ids != nullptr && ids->ne[1] >= prefill_all_experts_min && n_expert <= 512) {
+            st.used.assign(n_expert, true);
+        } else {
+            st.ids_data.resize(ggml_nbytes(ids)/sizeof(int32_t));
+            ggml_backend_tensor_get_async(backend, ids, st.ids_data.data(), 0, ggml_nbytes(ids));
+            ggml_backend_synchronize(backend);
+            st.n_ids_reads++;
+            st.t_ids += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_start).count();
+
+            st.used.assign(n_expert, false);
+            for (int64_t i1 = 0; i1 < ids->ne[1]; i1++) {
+                for (int64_t i0 = 0; i0 < ids->ne[0]; i0++) {
+                    const int32_t id = st.ids_data[i1*ids->nb[1]/sizeof(int32_t) + i0*ids->nb[0]/sizeof(int32_t)];
+                    GGML_ASSERT(id >= 0 && id < n_expert);
+                    st.used[id] = true;
+                }
             }
         }
 
         st.ids = ids;
     }
 
-    // where dst is device memory the host writes, the experts not in the MoE cache are filled into it on the cache's
-    // fill lanes, all at once below, instead of being uploaded one range at a time from the host weights
-    const bool fill = lctx->moe_cache && lctx->moe_cache->can_fill_experts(backend, src, dst);
+    static const bool no_prefill_pingpong = std::getenv("BMOE_NO_PREFILL_PINGPONG") != nullptr;
+    static const bool no_fill_pad_zero    = std::getenv("BMOE_NO_FILL_PAD_ZERO")    != nullptr;
+    if (fill && !no_prefill_pingpong && ids->ne[1] > 32) {
+        size_t n_cache_copies = 0;
+        if (lctx->moe_cache->fill_prefill_experts(backend, src, dst, st.used, n_cache_copies, !no_fill_pad_zero)) {
+            st.n_cache_copies += n_cache_copies;
+            st.t_host += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_start).count();
+            return true;
+        }
+    }
+
     st.fill.clear();
 
     // group consecutive experts and copy them together
@@ -3699,7 +3908,11 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
         lctx->moe_cache->fill_experts(backend, src, dst, st.fill);
         uint8_t * dst_host = (uint8_t *) lctx->moe_cache->host_ptr(dst);
         for (size_t off : st.fill_pad) {
-            memcpy(dst_host + off, (const uint8_t *) src->data + off, std::min<size_t>(expert_size, 512));
+            if (!no_fill_pad_zero) {
+                memset(dst_host + off, 0, std::min<size_t>(expert_size, 512));
+            } else {
+                memcpy(dst_host + off, (const uint8_t *) src->data + off, std::min<size_t>(expert_size, 512));
+            }
         }
         st.fill_pad.clear();
     }
@@ -5250,6 +5463,30 @@ float * llama_get_logits_ith(llama_context * ctx, int32_t i) {
     return res;
 }
 
+int32_t llama_get_draft_topk_ith(
+        llama_context * ctx,
+        int32_t i,
+        llama_token * ids_out,
+        float * probs_out,
+        int32_t k) {
+    ctx->synchronize();
+    return ctx->get_draft_topk_ith(i, ids_out, probs_out, k);
+}
+
+void llama_set_tree_spec(
+        llama_context * ctx,
+        int32_t n_nodes,
+        const int32_t * parents) {
+    ctx->set_tree_spec(n_nodes, parents);
+}
+
+bool llama_commit_tree_path(
+        llama_context * ctx,
+        int32_t n_keep,
+        const int32_t * keep_node_ids) {
+    return ctx->commit_tree_path(n_keep, keep_node_ids);
+}
+
 float * llama_get_embeddings(llama_context * ctx) {
     ctx->synchronize();
 
@@ -5294,6 +5531,10 @@ bool llama_set_embeddings_nextn_rows(llama_context * ctx, int64_t row0, int64_t 
     return ctx->set_h_nextn_rows(row0, n_rows, data);
 }
 
+bool llama_copy_embeddings_nextn_rows(llama_context * ctx, int64_t src_row, int64_t dst_row, int64_t n_rows) {
+    return ctx->copy_h_nextn_rows(src_row, dst_row, n_rows);
+}
+
 bool llama_set_ctx_state_src(llama_context * ctx, llama_context * ctx_src) {
     return ctx->set_ctx_state_src(ctx_src);
 }
@@ -5320,6 +5561,10 @@ void llama_set_nextn_layer_offset(llama_context * ctx, int32_t offset) {
 
 bool llama_set_moe_cache_fill(llama_context * ctx, llama_moe_cache_fill_fn fn, void * user_data, size_t dst_align) {
     return ctx->set_moe_cache_fill(fn, user_data, dst_align);
+}
+
+bool llama_set_moe_cache_fill_cancel(llama_context * ctx, llama_moe_cache_fill_cancel_fn fn) {
+    return ctx->set_moe_cache_fill_cancel(fn);
 }
 
 bool llama_moe_cache_fill_staged(const llama_context * ctx) {

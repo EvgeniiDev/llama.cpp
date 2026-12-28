@@ -1,0 +1,96 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_control_flow_attributes : require
+
+layout(local_size_x = 128) in;
+
+layout(binding = 0) readonly buffer A { uvec4 data_a[]; };
+layout(binding = 1) readonly buffer S { float16_t data_s[]; };
+layout(binding = 2) readonly buffer B { B_VEC4 data_b4[]; };
+layout(binding = 3) writeonly buffer D { float data_d[]; };
+
+layout(push_constant) uniform PC {
+    uint M;
+    uint N;
+    uint K;
+    uint pad;
+} pc;
+
+void main() {
+    const uint wg_m = gl_WorkGroupID.x;
+    const uint k_split_id = gl_WorkGroupID.y;
+    const uint k_splits = gl_NumWorkGroups.y;
+    const uint m_base = wg_m * 64u;
+    if (m_base >= pc.M) {
+        return;
+    }
+
+    const uint tid = gl_LocalInvocationID.x;
+    const uint t_row = tid >> 1u; // 0..63
+    const uint t_hlf = tid & 1u;  // 0..1
+    const uint nbpr = pc.K >> 7u;
+
+    const uint ib_per_split = (nbpr + k_splits - 1u) / k_splits;
+    const uint ib_start = k_split_id * ib_per_split;
+    const uint ib_end   = min(nbpr, ib_start + ib_per_split);
+    if (ib_start >= ib_end) {
+        return;
+    }
+
+    const uint16_t C3C00 = uint16_t(0x3C00u);
+    float acc = 0.0;
+
+    uint a_idx = (wg_m * nbpr + ib_start) * 128u + tid;
+    uint s_idx = (wg_m * nbpr + ib_start) * 64u + t_row;
+
+    uvec4 cur_a = data_a[a_idx];
+    float cur_da = float(data_s[s_idx]);
+
+    for (uint ib = ib_start; ib < ib_end; ++ib) {
+        const uvec4 qa = cur_a;
+        const float da = cur_da;
+        if (ib + 1u < ib_end) {
+            a_idx += 128u;
+            s_idx += 64u;
+            cur_a = data_a[a_idx];
+            cur_da = float(data_s[s_idx]);
+        }
+
+        const uint b4_base = (ib << 5u) + (t_hlf << 4u);
+        float dot_q = 0.0;
+        float sum_b = 0.0;
+
+        [[unroll]] for (uint w = 0u; w < 4u; ++w) {
+            const uint word = qa[w];
+            const uint k4 = b4_base + (w << 2u);
+            [[unroll]] for (uint p = 0u; p < 4u; ++p) {
+                const uint u = (word >> (p << 1u)) & 0x03030303u;
+                const uint16_t lo = uint16_t(u);
+                const uint16_t hi = uint16_t(u >> 16u);
+                // '+' instead of '|' avoids Apple AGX3 binary packer refusal on bfi shift-by-9
+                const vec4 qv = vec4(
+                    float(uint16BitsToFloat16(C3C00 + ((lo & uint16_t(3u))      << uint16_t(9u)))),
+                    float(uint16BitsToFloat16(C3C00 + ((lo & uint16_t(0x0300u)) << uint16_t(1u)))),
+                    float(uint16BitsToFloat16(C3C00 + ((hi & uint16_t(3u))      << uint16_t(9u)))),
+                    float(uint16BitsToFloat16(C3C00 + ((hi & uint16_t(0x0300u)) << uint16_t(1u))))
+                );
+                const vec4 bv = vec4(data_b4[k4 + p]);
+                dot_q = fma(qv.x, bv.x, dot_q);
+                dot_q = fma(qv.y, bv.y, dot_q);
+                dot_q = fma(qv.z, bv.z, dot_q);
+                dot_q = fma(qv.w, bv.w, dot_q);
+                sum_b += (bv.x + bv.y) + (bv.z + bv.w);
+            }
+        }
+        acc = fma(fma(2.0, dot_q, -3.0 * sum_b), da, acc);
+    }
+
+    acc += subgroupShuffleXor(acc, 1u);
+    if (t_hlf == 0u) {
+        data_d[k_split_id * pc.M + m_base + t_row] = acc;
+    }
+}

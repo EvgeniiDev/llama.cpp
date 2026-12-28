@@ -23,7 +23,9 @@
 
 #include <algorithm>
 #include <cassert>
+#include <cctype>
 #include <cfloat>
+#include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -35,6 +37,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params & params) {
@@ -1448,10 +1451,8 @@ static buft_list_t make_gpu_buft_list(ggml_backend_dev_t dev, llama_split_mode s
         }
     }
 
-    // add the device default buffer type
-    buft_list.emplace_back(dev, ggml_backend_dev_buffer_type(dev));
-
-    // add the device extra buffer type (if any)
+    // add the device extra buffer type (if any) BEFORE the default buffer type
+    // (mirrors make_cpu_buft_list so repacked GPU buffer types like Vulkan0_RP2 are tried first)
     ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
     if (reg) {
         auto ggml_backend_dev_get_extra_bufts_fn = (ggml_backend_dev_get_extra_bufts_t)
@@ -1465,6 +1466,9 @@ static buft_list_t make_gpu_buft_list(ggml_backend_dev_t dev, llama_split_mode s
             }
         }
     }
+
+    // add the device default buffer type
+    buft_list.emplace_back(dev, ggml_backend_dev_buffer_type(dev));
 
     return buft_list;
 }
@@ -1585,6 +1589,7 @@ llama_model::llama_model(const llama_model_params & params) : params(params), pi
 }
 
 llama_model::~llama_model() {
+    llama_qwen4_ple_prefetch_shutdown(this);
     for (auto * lora : loras) {
         delete lora;
     }
@@ -2027,7 +2032,8 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
     ml.done_getting_tensors();
 
-    if (per_layer_tok_embd && ml.lazy.has(per_layer_tok_embd)) {
+    if (per_layer_tok_embd && !std::getenv("BMOE_NO_EMBD_MADVISE") &&
+        (ml.lazy.has(per_layer_tok_embd) || (ml.use_mmap && ggml_nbytes(per_layer_tok_embd) > (512ull << 20)))) {
         LLAMA_LOG_INFO("%s: enabling prefetch for '%s'\n", __func__, per_layer_tok_embd->name);
 
         can_prefetch.insert(per_layer_tok_embd);
@@ -2187,6 +2193,15 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         }
     }
 
+    if (!ml.no_alloc && tok_embd && tok_embd->buffer) {
+        ggml_backend_dev_t tok_dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(tok_embd->buffer));
+        if (tok_dev && tok_dev != cpu_dev) {
+            LLAMA_LOG_INFO("%s: placing '%s' on %s (%s, %.2f MiB)\n",
+                __func__, tok_embd->name, ggml_backend_dev_name(tok_dev),
+                ggml_backend_buffer_name(tok_embd->buffer), ggml_nbytes(tok_embd) / (1024.0 * 1024.0));
+        }
+    }
+
     if (ml.no_alloc) {
         return true;
     }
@@ -2218,6 +2233,360 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     }
 
     load_tensors_hadamard();
+
+    // Qwen4Exp: precompute probit-damped analytical [n_embd, hc] HC predictor weights:
+    //   hc_ffn_norm_pred[k] = hc_ffn_norm[k] * E[sigmoid(gate[k])]
+    // Matches build_hc_mix in models/qwen4exp.cpp:
+    //   xn_raw = rms_norm(x) ~ N(0, I), xn = xn_raw * w_norm,
+    //   lo = silu((1/hc) * W_down * xn), gate = W_up * lo, mixed = mean_s(xn * sigmoid(gate)).
+    static const bool hc_pred_probit = std::getenv("BMOE_HC_PRED_PROBIT") != nullptr;
+    if (arch == LLM_ARCH_QWEN4EXP && hc_pred_probit) {
+        const int64_t hc     = hparams.dsv4_hc_mult;
+        const int64_t n_embd = hparams.n_embd;
+        const int64_t hc_dim = hc * n_embd;
+        const int n_trunk    = std::min<int>((int) layers.size(), (int) hparams.n_layer());
+
+        auto read_rows_f32 = [](const ggml_tensor * tensor, int64_t row0, int64_t n_rows, float * out) -> bool {
+            const size_t nelements = (size_t) n_rows * (size_t) tensor->ne[0];
+            const size_t offset    = (size_t) row0 * tensor->nb[1];
+            const size_t nbytes    = ggml_row_size(tensor->type, tensor->ne[0]) * (size_t) n_rows;
+
+            if (tensor->type == GGML_TYPE_F32) {
+                ggml_backend_tensor_get(tensor, out, offset, nbytes);
+                return true;
+            }
+            std::vector<uint8_t> buf(nbytes);
+            ggml_backend_tensor_get(tensor, buf.data(), offset, nbytes);
+
+            const ggml_type_traits * traits = ggml_get_type_traits(tensor->type);
+            if (tensor->type == GGML_TYPE_F16) {
+                ggml_fp16_to_fp32_row((const ggml_fp16_t *) buf.data(), out, nelements);
+                return true;
+            } else if (tensor->type == GGML_TYPE_BF16) {
+                ggml_bf16_to_fp32_row((const ggml_bf16_t *) buf.data(), out, nelements);
+                return true;
+            } else if (traits != nullptr && traits->to_float != nullptr) {
+                traits->to_float(buf.data(), out, nelements);
+                return true;
+            }
+            return false;
+        };
+
+        auto apply_weight_scale = [&](const ggml_tensor * w, int64_t n_rows, int64_t n_cols, float * data) {
+            ggml_tensor * sc = w_scales.get(w);
+            if (!sc || sc->buffer == nullptr || sc->type != GGML_TYPE_F32) {
+                return;
+            }
+            const int64_t n_sc = ggml_nelements(sc);
+            if (n_sc == 1) {
+                float s = 1.0f;
+                ggml_backend_tensor_get(sc, &s, 0, sizeof(float));
+                for (int64_t i = 0; i < n_rows * n_cols; ++i) {
+                    data[i] *= s;
+                }
+            } else if (n_sc >= n_rows) {
+                std::vector<float> s((size_t) n_rows);
+                ggml_backend_tensor_get(sc, s.data(), 0, (size_t) n_rows * sizeof(float));
+                for (int64_t r = 0; r < n_rows; ++r) {
+                    const float sr = s[(size_t) r];
+                    float * row = data + r * n_cols;
+                    for (int64_t c = 0; c < n_cols; ++c) {
+                        row[c] *= sr;
+                    }
+                }
+            }
+        };
+
+        std::vector<int> eligible_layers;
+        if (hc > 0 && n_embd > 0) {
+            eligible_layers.reserve(n_trunk);
+            for (int il = 0; il < n_trunk; ++il) {
+                const auto & layer = layers[il];
+                const ggml_tensor * w_norm = layer.hc_ffn_norm;
+                const ggml_tensor * w_up   = layer.hc_ffn_up;
+                const ggml_tensor * w_down = layer.hc_ffn_down_inject ? layer.hc_ffn_down_inject : layer.hc_ffn_down;
+                if (!w_norm || !w_up || !w_down || !w_norm->buffer || !w_up->buffer || !w_down->buffer) {
+                    continue;
+                }
+                const int64_t n_lo = layer.hc_ffn_down_inject ? (w_down->ne[1] - hc) : w_down->ne[1];
+                if (w_norm->ne[0] != n_embd || w_norm->ne[1] != hc ||
+                        n_lo <= 0 || w_down->ne[0] != hc_dim ||
+                        w_up->ne[0] != n_lo || w_up->ne[1] != hc_dim) {
+                    continue;
+                }
+                eligible_layers.push_back(il);
+            }
+        }
+
+        if (!eligible_layers.empty()) {
+            const auto t0 = std::chrono::steady_clock::now();
+
+            ggml_backend_dev_t dev0 = dev_layer(0);
+            ggml_backend_buffer_type_t buft = dev0 ? ggml_backend_dev_buffer_type(dev0) : ggml_backend_dev_buffer_type(cpu_dev);
+
+            ggml_init_params init_params = {
+                /*.mem_size   =*/ ggml_tensor_overhead() * eligible_layers.size(),
+                /*.mem_buffer =*/ NULL,
+                /*.no_alloc   =*/ true,
+            };
+            ggml_context_ptr pred_ctx { ggml_init(init_params) };
+            std::vector<std::pair<int, ggml_tensor *>> pred_tensors;
+            if (pred_ctx) {
+                pred_tensors.reserve(eligible_layers.size());
+                for (int il : eligible_layers) {
+                    ggml_tensor * t = ggml_new_tensor_2d(pred_ctx.get(), GGML_TYPE_F32, n_embd, hc);
+                    ggml_format_name(t, "blk.%d.hc_ffn_norm_pred.weight", il);
+                    pred_tensors.emplace_back(il, t);
+                }
+                ggml_backend_buffer_ptr pred_buf { ggml_backend_alloc_ctx_tensors_from_buft(pred_ctx.get(), buft) };
+                if (pred_buf) {
+                    ggml_backend_buffer_set_usage(pred_buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+
+                    // 16-point Gauss-Hermite quadrature on u ~ N(0, 1) (8 symmetric positive pairs: z_q = sqrt(2)*x_q, w_q / sqrt(pi))
+                    static constexpr double k_gh16[8][2] = {
+                        { 0.38676060450055738, 0.28656852123801207 },
+                        { 1.1638291005549648,  0.15833837275094961 },
+                        { 1.9519803457163336,  0.047284752354014005 },
+                        { 2.7602450476307019,  0.0072669376011847376 },
+                        { 3.6008736241715487,  0.00052598492657390935 },
+                        { 4.492955302520012,   1.5300032162487296e-05 },
+                        { 5.4722257059493433,  1.3094732162868195e-07 },
+                        { 6.6308781983931295,  1.4978147231618299e-10 },
+                    };
+                    static constexpr double k_pi_over_8 = 3.14159265358979323846 / 8.0;
+                    auto silu_d = [](double x) -> double {
+                        return x >= 0.0 ? x / (1.0 + std::exp(-x)) : (x * std::exp(x)) / (1.0 + std::exp(x));
+                    };
+                    auto sigmoid_d = [](double x) -> double {
+                        return x >= 0.0 ? 1.0 / (1.0 + std::exp(-x)) : std::exp(x) / (1.0 + std::exp(x));
+                    };
+
+                    const double inv_hc = 1.0 / (double) hc;
+                    std::vector<float> w_norm_f32((size_t) hc_dim);
+                    std::vector<float> w_down_f32;
+                    std::vector<float> w_up_f32;
+                    std::vector<double> m_silu;
+                    std::vector<double> v_silu;
+                    std::vector<float> pred_f32((size_t) hc_dim);
+
+                    size_t n_built = 0;
+                    for (const auto & [il, t_pred] : pred_tensors) {
+                        const auto & layer = layers[il];
+                        const ggml_tensor * w_norm = layer.hc_ffn_norm;
+                        const ggml_tensor * w_up   = layer.hc_ffn_up;
+                        const ggml_tensor * w_down = layer.hc_ffn_down_inject ? layer.hc_ffn_down_inject : layer.hc_ffn_down;
+                        const int64_t n_lo = layer.hc_ffn_down_inject ? (w_down->ne[1] - hc) : w_down->ne[1];
+
+                        w_down_f32.resize((size_t) n_lo * (size_t) hc_dim);
+                        w_up_f32.resize((size_t) hc_dim * (size_t) n_lo);
+                        if (!read_rows_f32(w_norm, 0, hc, w_norm_f32.data()) ||
+                            !read_rows_f32(w_down, 0, n_lo, w_down_f32.data()) ||
+                            !read_rows_f32(w_up,   0, hc_dim, w_up_f32.data())) {
+                            continue;
+                        }
+                        apply_weight_scale(w_down, n_lo, hc_dim, w_down_f32.data());
+                        apply_weight_scale(w_up, hc_dim, n_lo, w_up_f32.data());
+
+                        m_silu.resize((size_t) n_lo);
+                        v_silu.resize((size_t) n_lo);
+                        for (int64_t r = 0; r < n_lo; ++r) {
+                            const float * row = w_down_f32.data() + r * hc_dim;
+                            double sum_sq = 0.0;
+                            for (int64_t k = 0; k < hc_dim; ++k) {
+                                const double a = (double) row[k] * (double) w_norm_f32[(size_t) k];
+                                sum_sq += a * a;
+                            }
+                            const double s = inv_hc * std::sqrt(sum_sq);
+                            double m1 = 0.0;
+                            double m2 = 0.0;
+                            for (int q = 0; q < 8; ++q) {
+                                const double u = s * k_gh16[q][0];
+                                const double w = k_gh16[q][1];
+                                const double yp = silu_d(u);
+                                const double yn = silu_d(-u);
+                                m1 += w * (yp + yn);
+                                m2 += w * (yp * yp + yn * yn);
+                            }
+                            m_silu[(size_t) r] = m1;
+                            v_silu[(size_t) r] = std::max(0.0, m2 - m1 * m1);
+                        }
+
+                        for (int64_t k = 0; k < hc_dim; ++k) {
+                            const float * row = w_up_f32.data() + k * n_lo;
+                            double mu_g  = 0.0;
+                            double var_g = 0.0;
+                            for (int64_t r = 0; r < n_lo; ++r) {
+                                const double w = (double) row[r];
+                                mu_g  += w * m_silu[(size_t) r];
+                                var_g += w * w * v_silu[(size_t) r];
+                            }
+                            const double e_gate = sigmoid_d(mu_g / std::sqrt(1.0 + k_pi_over_8 * var_g));
+                            pred_f32[(size_t) k] = (float) ((double) w_norm_f32[(size_t) k] * e_gate);
+                        }
+
+                        ggml_backend_tensor_set(t_pred, pred_f32.data(), 0, pred_f32.size() * sizeof(float));
+                        layers[il].hc_ffn_norm_pred = t_pred;
+                        ++n_built;
+                    }
+
+                    if (n_built > 0) {
+                        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                        LLAMA_LOG_INFO("%s: built probit-damped HC predictor for %zu layer(s) on %s (%.2f MiB, %.1f ms)\n",
+                            __func__, n_built, ggml_backend_buffer_name(pred_buf.get()),
+                            ggml_backend_buffer_get_size(pred_buf.get()) / (1024.0 * 1024.0), ms);
+                        hc_pred_ctx = std::move(pred_ctx);
+                        hc_pred_buf = std::move(pred_buf);
+                    }
+                } else {
+                    LLAMA_LOG_WARN("%s: failed to allocate %s buffer for probit-damped HC predictor; falling back to raw hc_ffn_norm\n",
+                        __func__, ggml_backend_buft_name(buft));
+                }
+            }
+        }
+    }
+
+    // Qwen4Exp: optional load-time re-quantized output_mtp.weight used ONLY by graph_mtp
+    // (trunk graph keeps untouched model.output so trunk logits remain 100% lossless).
+    if (arch == LLM_ARCH_QWEN4EXP && output != nullptr && output->buffer != nullptr) {
+        const char * env_mtp_q = std::getenv("BMOE_MTP_OUTPUT_QUANT");
+        ggml_type target_type = GGML_TYPE_COUNT;
+        if (env_mtp_q && env_mtp_q[0] != '\0') {
+            std::string mode(env_mtp_q);
+            for (char & c : mode) {
+                c = (char) std::tolower((unsigned char) c);
+            }
+            if (mode == "0" || mode == "off" || mode == "none" || mode == "false") {
+                target_type = GGML_TYPE_COUNT;
+            } else if (mode == "q4_0") {
+                target_type = GGML_TYPE_Q4_0;
+            } else if (mode == "iq4_xs") {
+                target_type = GGML_TYPE_IQ4_XS;
+            } else {
+                LLAMA_LOG_WARN("%s: unknown BMOE_MTP_OUTPUT_QUANT='%s' (expected 'q4_0', 'iq4_xs', or 'off'); ignoring\n",
+                    __func__, env_mtp_q);
+            }
+        }
+
+        const bool has_mtp_block =
+            hparams.n_layer_nextn > 0 &&
+            layers.size() > hparams.n_layer() &&
+            layers[hparams.n_layer()].nextn.eh_proj != nullptr;
+
+        if (target_type != GGML_TYPE_COUNT && has_mtp_block && output->type != target_type) {
+            const int64_t n_cols = output->ne[0];
+            const int64_t n_rows = output->ne[1];
+            const size_t  src_row_bytes = ggml_row_size(output->type, n_cols);
+            const size_t  dst_row_bytes = ggml_row_size(target_type, n_cols);
+            const ggml_type_traits * src_traits = ggml_get_type_traits(output->type);
+            const bool can_dequant =
+                output->type == GGML_TYPE_F32 ||
+                output->type == GGML_TYPE_F16 ||
+                output->type == GGML_TYPE_BF16 ||
+                (src_traits != nullptr && src_traits->to_float != nullptr);
+
+            if (can_dequant && n_cols > 0 && n_rows > 0 &&
+                    n_cols % ggml_blck_size(target_type) == 0 &&
+                    output->nb[1] == src_row_bytes &&
+                    !w_scales.get(output) &&
+                    hdmd.rot.find(output) == hdmd.rot.end()) {
+                const auto t0 = std::chrono::steady_clock::now();
+
+                ggml_backend_buffer_type_t out_buft = ggml_backend_buffer_get_type(output->buffer);
+                ggml_backend_dev_t out_dev = ggml_backend_buft_get_device(out_buft);
+                ggml_backend_buffer_type_t mtp_buft = out_dev ? ggml_backend_dev_buffer_type(out_dev) : ggml_backend_cpu_buffer_type();
+
+                ggml_init_params init_params = {
+                    /*.mem_size   =*/ ggml_tensor_overhead(),
+                    /*.mem_buffer =*/ NULL,
+                    /*.no_alloc   =*/ true,
+                };
+                ggml_context_ptr mtp_ctx { ggml_init(init_params) };
+                if (mtp_ctx) {
+                    ggml_tensor * t_mtp = ggml_new_tensor_2d(mtp_ctx.get(), target_type, n_cols, n_rows);
+                    ggml_set_name(t_mtp, "output_mtp.weight");
+
+                    ggml_backend_buffer_ptr mtp_buf { ggml_backend_alloc_ctx_tensors_from_buft(mtp_ctx.get(), mtp_buft) };
+                    if (mtp_buf) {
+                        ggml_backend_buffer_set_usage(mtp_buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+
+                        // Initialize quantization lookup tables once before spawning worker threads
+                        ggml_quantize_init(target_type);
+
+                        constexpr int64_t k_chunk_rows = 4096;
+                        const unsigned int n_threads = std::min<unsigned int>(
+                            8u, std::max<unsigned int>(1u, std::thread::hardware_concurrency()));
+
+                        std::vector<uint8_t> chunk_src(output->type == GGML_TYPE_F32 ? 0 : (size_t) k_chunk_rows * src_row_bytes);
+                        std::vector<float>   chunk_f32((size_t) k_chunk_rows * (size_t) n_cols);
+                        std::vector<uint8_t> chunk_dst((size_t) k_chunk_rows * dst_row_bytes);
+
+                        for (int64_t row0 = 0; row0 < n_rows; row0 += k_chunk_rows) {
+                            const int64_t n_chunk = std::min<int64_t>(k_chunk_rows, n_rows - row0);
+                            if (output->type == GGML_TYPE_F32) {
+                                ggml_backend_tensor_get(output, chunk_f32.data(),
+                                    (size_t) row0 * output->nb[1], (size_t) n_chunk * src_row_bytes);
+                            } else {
+                                ggml_backend_tensor_get(output, chunk_src.data(),
+                                    (size_t) row0 * output->nb[1], (size_t) n_chunk * src_row_bytes);
+                            }
+
+                            auto worker = [&](int64_t r_beg, int64_t r_end) {
+                                const int64_t nr = r_end - r_beg;
+                                float * f32_ptr = chunk_f32.data() + (size_t) r_beg * (size_t) n_cols;
+                                if (output->type != GGML_TYPE_F32) {
+                                    const uint8_t * src_ptr = chunk_src.data() + (size_t) r_beg * src_row_bytes;
+                                    const int64_t ne = nr * n_cols;
+                                    if (output->type == GGML_TYPE_F16) {
+                                        ggml_fp16_to_fp32_row((const ggml_fp16_t *) src_ptr, f32_ptr, ne);
+                                    } else if (output->type == GGML_TYPE_BF16) {
+                                        ggml_bf16_to_fp32_row((const ggml_bf16_t *) src_ptr, f32_ptr, ne);
+                                    } else {
+                                        src_traits->to_float(src_ptr, f32_ptr, ne);
+                                    }
+                                }
+                                uint8_t * dst_ptr = chunk_dst.data() + (size_t) r_beg * dst_row_bytes;
+                                ggml_quantize_chunk(target_type, f32_ptr, dst_ptr, 0, nr, n_cols, nullptr);
+                            };
+
+                            const unsigned int n_workers = (unsigned int) std::min<int64_t>(n_threads, n_chunk);
+                            if (n_workers <= 1) {
+                                worker(0, n_chunk);
+                            } else {
+                                std::vector<std::thread> threads;
+                                threads.reserve(n_workers);
+                                for (unsigned int tid = 0; tid < n_workers; ++tid) {
+                                    const int64_t r_beg = (n_chunk * (int64_t) tid) / (int64_t) n_workers;
+                                    const int64_t r_end = (n_chunk * (int64_t) (tid + 1)) / (int64_t) n_workers;
+                                    if (r_beg < r_end) {
+                                        threads.emplace_back(worker, r_beg, r_end);
+                                    }
+                                }
+                                for (auto & th : threads) {
+                                    th.join();
+                                }
+                            }
+
+                            ggml_backend_tensor_set(t_mtp, chunk_dst.data(),
+                                (size_t) row0 * t_mtp->nb[1], (size_t) n_chunk * dst_row_bytes);
+                        }
+
+                        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                        LLAMA_LOG_INFO("%s: built MTP output weight '%s' (%s -> %s) on %s (%.2f MiB, %.1f ms, %u threads)\n",
+                            __func__, t_mtp->name, ggml_type_name(output->type), ggml_type_name(target_type),
+                            ggml_backend_buffer_name(mtp_buf.get()),
+                            ggml_backend_buffer_get_size(mtp_buf.get()) / (1024.0 * 1024.0), ms, n_threads);
+                        output_mtp     = t_mtp;
+                        output_mtp_ctx = std::move(mtp_ctx);
+                        output_mtp_buf = std::move(mtp_buf);
+                    } else {
+                        LLAMA_LOG_WARN("%s: failed to allocate %s buffer for '%s' (%s); graph_mtp will fall back to '%s'\n",
+                            __func__, ggml_backend_buft_name(mtp_buft), t_mtp->name,
+                            ggml_type_name(target_type), output->name);
+                    }
+                }
+            }
+        }
+    }
 
     return true;
 }
@@ -2442,10 +2811,11 @@ void llama_model_base::load_tensors_hadamard() {
             }
 
             ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(weight->buffer);
-            // CPU extra buffer types (e.g. CPU_REPACK) only accept tensors they can repack
+            // Extra buffer types (e.g. CPU_REPACK, Vulkan0_RP2) only accept tensors they can repack
             if (ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft)) {
-                if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
-                    buft = ggml_backend_dev_buffer_type(dev);
+                ggml_backend_buffer_type_t default_buft = ggml_backend_dev_buffer_type(dev);
+                if (default_buft != nullptr && buft != default_buft) {
+                    buft = default_buft;
                 }
             }
             if (target == &hdmd.rot) {
@@ -2568,8 +2938,29 @@ ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM
         // blocks that are not model layers (e.g. the blocks of a head) go with the output
         buft_list_layer = (size_t) tn.bid < pimpl->dev_layer.size() ? pimpl->dev_layer.at(tn.bid).buft_list : pimpl->dev_output.buft_list;
     }
+    const buft_list_t * buft_list_input = pimpl->dev_input.buft_list;
+    if (tn.tensor == LLM_TENSOR_TOKEN_EMBD && !(flags & llama_model_loader::TENSOR_DUPLICATED) &&
+            n_gpu_layers() > 0 && pimpl->dev_output.dev != nullptr && pimpl->dev_output.dev != pimpl->dev_input.dev &&
+            std::getenv("BMOE_NO_GPU_TOK_EMBD") == nullptr) {
+        const std::string wname = (tn.suffix != nullptr && strcmp(tn.suffix, "weight") == 0)
+            ? tn.str()
+            : LLM_TN_IMPL(tn.arch, tn.tensor, "weight", tn.bid, tn.xid).str();
+        const ggml_tensor * meta = ml.get_tensor_meta(wname.c_str());
+        size_t nbytes = meta ? ggml_nbytes(meta) : 0;
+        if (nbytes == 0 && ml.metadata != nullptr) {
+            const int64_t tid = gguf_find_tensor(ml.metadata, wname.c_str());
+            if (tid != -1) {
+                const ggml_type ttype = gguf_get_tensor_type(ml.metadata, tid);
+                const int64_t * tne   = gguf_get_tensor_ne(ml.metadata, tid);
+                nbytes = ggml_row_size(ttype, tne[0]) * (size_t) tne[1] * (size_t) tne[2] * (size_t) tne[3];
+            }
+        }
+        if (nbytes > 0 && nbytes <= (512ull << 20)) {
+            buft_list_input = pimpl->dev_output.buft_list;
+        }
+    }
     ggml_tensor * t = ml.create_tensor(
-        hparams, &pimpl->cpu_buft_list, pimpl->dev_input.buft_list, pimpl->dev_output.buft_list, buft_list_layer,
+        hparams, &pimpl->cpu_buft_list, buft_list_input, pimpl->dev_output.buft_list, buft_list_layer,
         tn, ne, flags);
 
     if (tn.suffix == nullptr || strcmp(tn.suffix, "weight") != 0 || (flags & llama_model_loader::TENSOR_NO_SCALE)) {
@@ -2696,6 +3087,9 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_model::memory_breakdown() con
                 ret[ggml_backend_buffer_get_type(buf.get())] += ggml_backend_buffer_get_size(buf.get());
             }
         }
+    }
+    if (output_mtp_buf) {
+        ret[ggml_backend_buffer_get_type(output_mtp_buf.get())] += ggml_backend_buffer_get_size(output_mtp_buf.get());
     }
     return ret;
 }

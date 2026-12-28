@@ -62,6 +62,7 @@ typedef struct VkPhysicalDeviceCooperativeMatrixMaintenance1FeaturesEXT {
 #    include <spirv/unified1/spirv.hpp>
 #endif
 
+#include <atomic>
 #include <algorithm>
 #include <cmath>
 #include <functional>
@@ -343,6 +344,7 @@ typedef std::weak_ptr<vk_buffer_struct> vk_buffer_ref;
 struct ggml_backend_vk_buffer_type_context {
     std::string name;
     vk_device device;
+    bool is_rp2 = false;
 };
 
 struct vk_command_buffer {
@@ -850,6 +852,7 @@ struct vk_device_struct {
     uint32_t coopmat_k;
 
     bool coopmat_int_support;
+    bool coopmat_int_u8s8_16x16x16_support {};
     uint32_t coopmat_int_m;
     uint32_t coopmat_int_n;
     uint32_t coopmat_int_k;
@@ -866,6 +869,7 @@ struct vk_device_struct {
     bool coopmat2_ssm_support {};
     bool coopmat2_decode_vector;
     uint32_t coopmat2_reserved_shmem {};
+    uint32_t coopmat2_max_dim {};
 
     bool dot2_f16 {};
     bool ocp_fp4 {};
@@ -914,6 +918,17 @@ struct vk_device_struct {
     vk_pipeline pipeline_mul_mat_scale_f32;
     vk_pipeline pipeline_mul_mat_scale_f32_fp8;
     vk_pipeline pipeline_quantize_q8_1_x4;
+    vk_pipeline pipeline_quantize_q8_128_f32;
+    vk_pipeline pipeline_quantize_q8_128_f16;
+    vk_pipeline pipeline_mul_mat_rp2_vec_n1_f32;
+    vk_pipeline pipeline_mul_mat_rp2_vec_n1_f16;
+    vk_pipeline pipeline_mul_mat_rp2_igemm_n16_bm64;
+    vk_pipeline pipeline_mul_mat_rp2_igemm_n16_bm32;
+    vk_pipeline pipeline_mul_mat_rp2_igemm_prefill_db32_af16;
+    vk_pipeline pipeline_mul_mat_rp2_igemm_prefill_db32_fp32;
+    vk_pipeline pipeline_mul_mat_ptq1_igemm_n16;
+    vk_pipeline pipeline_mul_mat_ptq1_igemm_prefill_db32_af16;
+    vk_pipeline pipeline_mul_mat_ptq1_igemm_prefill_db32_fp32;
     std::array<vk_pipeline, 2> pipeline_quantize_f8_e4m3_f32;
     std::array<vk_pipeline, 2> pipeline_quantize_f8_e4m3_f16;
     std::array<vk_pipeline, 2> pipeline_quantize_f8_e4m3_bf16;
@@ -924,6 +939,10 @@ struct vk_device_struct {
     vk_pipeline pipeline_dequant_mul_mat_vec_f32_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT][mul_mat_vec_max_cols];
     vk_pipeline pipeline_dequant_mul_mat_vec_f16_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT][mul_mat_vec_max_cols];
     vk_pipeline pipeline_dequant_mul_mat_vec_id_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT];
+    vk_pipeline pipeline_dequant_mul_mat_vec_id_grouped_iq4_xs_f32;
+    vk_pipeline pipeline_dequant_mul_mat_vec_id_grouped_q4_k_f32;
+    vk_pipeline pipeline_dequant_mul_mat_vec_id_grouped_iq4_xs_gate_up_f32;
+    vk_pipeline pipeline_dequant_mul_mat_vec_ptq1_0_gate_up_f32[4];
 
     vk_pipeline pipeline_dequant_mul_mat_vec_q8_1_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT][mul_mat_vec_max_cols];
     vk_pipeline pipeline_dequant_mul_mat_vec_id_q8_1_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT];
@@ -1090,6 +1109,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_lightning_indexer_f32[GGML_TYPE_COUNT];
     // [size_idx][kda][replay] where size_idx: 0=d16, 1=d32, 2=d64, 3=d128
     vk_pipeline pipeline_gated_delta_net[4][2][2];
+    vk_pipeline pipeline_gated_delta_net_tree[2];
     vk_pipeline pipeline_gated_delta_net_cm[2];
     vk_pipeline pipeline_gated_delta_net_cm_v32[2];
     vk_pipeline pipeline_gated_delta_net_cm_v128[2];
@@ -1147,6 +1167,10 @@ struct vk_device_struct {
     vk_buffer iq_grid_buf;
 
     ggml_backend_buffer_type buffer_type;
+    bool rp2_enabled {};
+    bool ptq1_igemm_enabled {};
+    ggml_backend_buffer_type buffer_type_rp2 {};
+    ggml_backend_buffer_type_t extra_bufts[2] = {};
 
     bool disable_fusion;
     std::atomic<bool> fusion_stats_enabled {false};
@@ -1252,6 +1276,9 @@ typedef std::vector<vk_submission> vk_sequence;
 #define MAT_VEC_FUSION_FLAGS_WEIGHT_SCALE 0x10
 #define MAT_VEC_FUSION_FLAGS_WEIGHT_SCALE_VEC 0x20
 #define MAT_VEC_FUSION_FLAGS_WEIGHT_SCALE_2D 0x40
+#define MAT_VEC_FUSION_FLAGS_CPU_GROUPED 0x80
+#define MAT_VEC_FUSION_FLAGS_ZERO_TILES 0x100
+#define MAT_VEC_FUSION_FLAGS_MOE_WEIGHTS 0x200
 
 struct vk_staging_memcpy {
     vk_staging_memcpy(void * _dst, const void * _src, size_t _n) : dst(_dst), src(_src), n(_n) {}
@@ -1413,9 +1440,13 @@ struct ggml_backend_vk_context {
     ggml_vk_garbage_collector gc;
     size_t prealloc_size_x, prealloc_size_y, prealloc_size_split_k, prealloc_size_add_rms_partials, prealloc_size_add_rms_partials_offset;
     vk_buffer prealloc_x, prealloc_y, prealloc_split_k, prealloc_add_rms_partials, sync_staging;
-    vk::Fence fence, almost_ready_fence;
+    vk::Fence fences[2];
+    vk::Fence almost_ready_fence;
     bool submit_pending {};
     bool almost_ready_fence_pending {};
+    bool fence_in_flight[2] = { false, false };
+    int latest_fence = -1;
+    bool fence_covers_latest = false;
     // Set before op_add and unset after op_rms_norm to indicate that the add should
     // write partial sums to accumulate the square of the vector components
     bool do_add_rms_partials_offset_calculation;
@@ -1430,6 +1461,15 @@ struct ggml_backend_vk_context {
     const ggml_tensor * prealloc_y_last_ids {};
     // True when the K dimension in prealloc_y is padded.
     bool prealloc_y_last_k_padded {};
+
+    // Cache the last count_experts metadata written into prealloc_split_k.
+    const ggml_tensor * prealloc_split_k_ids {};
+    const void * prealloc_split_k_ids_data {};
+    size_t prealloc_split_k_ids_view_offs {};
+    int64_t prealloc_split_k_ids_ne0 {};
+    int64_t prealloc_split_k_ids_ne1 {};
+    uint32_t prealloc_split_k_bn {};
+    uint32_t prealloc_split_k_n_experts {};
 
     // Track which nodes have been used since the last sync, and whether they were written to
     std::vector<const ggml_tensor *> unsynced_nodes_written;
@@ -1480,6 +1520,10 @@ struct ggml_backend_vk_context {
     // QSA indexer gather+add+top_k fused into one radix-select
     bool fused_topk_qsa {};
     bool fused_hc_post_gate {};
+    bool fused_moe_gate_up_swiglu {};
+    bool fused_dense_gate_up_swiglu {};
+    bool fused_mul_fwht {};
+    bool fused_gdn_state_cpy {};
     rms_norm_mode fused_rms_norm_mode {RMS_NORM_COUNT};
 
     // for GGML_VK_PERF_LOGGER

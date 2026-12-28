@@ -621,6 +621,7 @@ struct llama_layer {
     struct ggml_tensor * hc_attn_up     = nullptr;
     struct ggml_tensor * hc_attn_inject = nullptr;
     struct ggml_tensor * hc_ffn_norm    = nullptr;
+    struct ggml_tensor * hc_ffn_norm_pred = nullptr; // qwen4exp: probit-damped hc_ffn_norm * E[sigmoid(gate)]
     struct ggml_tensor * hc_ffn_down    = nullptr;
     struct ggml_tensor * hc_ffn_up      = nullptr;
     struct ggml_tensor * hc_ffn_inject  = nullptr;
@@ -927,6 +928,18 @@ struct llama_model {
     struct ggml_tensor * hc_head_norm = nullptr;
     struct ggml_tensor * hc_head_down = nullptr;
     struct ggml_tensor * hc_head_up   = nullptr;
+    // qwen4exp: probit-damped hc_ffn_norm_pred tensors owned independently of GGUF loader state
+    ggml_context_ptr        hc_pred_ctx;
+    ggml_backend_buffer_ptr hc_pred_buf;
+    // qwen4exp: load-time re-quantized output weight used ONLY by graph_mtp (BMOE_MTP_OUTPUT_QUANT)
+    struct ggml_tensor *    output_mtp = nullptr;
+    ggml_context_ptr        output_mtp_ctx;
+    ggml_backend_buffer_ptr output_mtp_buf;
+    // qwen35: online bilingual FR-Spec draft LM head (subset of output.weight rows) used ONLY by graph_mtp (BMOE_MTP_FRSPEC)
+    struct ggml_tensor *    mtp_d2t  = nullptr;
+    struct ggml_tensor *    mtp_head = nullptr;
+    ggml_context_ptr        mtp_frspec_ctx;
+    ggml_backend_buffer_ptr mtp_frspec_buf;
     struct ggml_tensor * per_layer_model_proj = nullptr;
     struct ggml_tensor * per_layer_proj_norm  = nullptr;
 
@@ -1223,3 +1236,6 @@ const char * llm_type_name(llm_type type);
 // For internal test use
 // TODO: remove
 const std::vector<std::pair<std::string, ggml_tensor *>> & llama_internal_get_tensor_map(const llama_model * model);
+
+// Drain/cancel any in-flight Qwen4 PLE prefetch jobs referencing `model` before unmapping its files.
+void llama_qwen4_ple_prefetch_shutdown(const struct llama_model * model);

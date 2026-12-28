@@ -1,6 +1,165 @@
 #include "models.h"
 #include "llama-memory-recurrent.h"
 
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <vector>
+
+namespace {
+
+bool qwen35_env_bool_default_true(const char * name) {
+    const char * val = std::getenv(name);
+    if (!val || !val[0]) {
+        return true;
+    }
+    return !(std::strcmp(val, "0") == 0 ||
+             std::strcmp(val, "false") == 0 ||
+             std::strcmp(val, "FALSE") == 0 ||
+             std::strcmp(val, "off") == 0 ||
+             std::strcmp(val, "OFF") == 0 ||
+             std::strcmp(val, "no") == 0 ||
+             std::strcmp(val, "NO") == 0);
+}
+
+int qwen35_env_clamped_int(const char * name, int def, int lo, int hi) {
+    const char * val = std::getenv(name);
+    if (!val || !val[0]) {
+        return def;
+    }
+    char * end = nullptr;
+    const long parsed = std::strtol(val, &end, 10);
+    if (end == val || *end != '\0') {
+        return def;
+    }
+    if (parsed < lo) return lo;
+    if (parsed > hi) return hi;
+    return (int) parsed;
+}
+
+// Inverse table for GPT-2 byte-level BPE unicode mapping (codepoints U+0000..U+0143 -> byte 0..255).
+const std::array<int16_t, 324> & qwen35_gpt2_u2b_table() {
+    static const std::array<int16_t, 324> tbl = [] {
+        std::array<int16_t, 324> t;
+        t.fill(-1);
+        std::array<bool, 256> direct{};
+        for (int b = '!'; b <= '~'; ++b) direct[b] = true;
+        for (int b = 0xA1; b <= 0xAC; ++b) direct[b] = true;
+        for (int b = 0xAE; b <= 0xFF; ++b) direct[b] = true;
+        int n = 0;
+        for (int b = 0; b < 256; ++b) {
+            if (direct[b]) {
+                t[b] = (int16_t) b;
+            } else {
+                t[256 + n] = (int16_t) b;
+                ++n;
+            }
+        }
+        return t;
+    }();
+    return tbl;
+}
+
+bool qwen35_decode_gpt2_token(const char * text, bool byte_encoded, std::vector<uint8_t> & out) {
+    out.clear();
+    if (!text || !text[0]) {
+        return false;
+    }
+    const uint8_t * p = (const uint8_t *) text;
+    if (!byte_encoded) {
+        while (*p) {
+            out.push_back(*p++);
+        }
+        return !out.empty();
+    }
+    const auto & u2b = qwen35_gpt2_u2b_table();
+    while (*p) {
+        uint32_t cp = 0;
+        if ((*p & 0x80u) == 0) {
+            cp = *p++;
+        } else if ((*p & 0xE0u) == 0xC0u) {
+            if ((p[1] & 0xC0u) != 0x80u) return false;
+            cp = ((uint32_t) (p[0] & 0x1Fu) << 6) | (uint32_t) (p[1] & 0x3Fu);
+            if (cp < 0x80u) return false;
+            p += 2;
+        } else {
+            // GPT-2 byte-to-unicode only uses codepoints U+0021..U+0143 (<= 2 UTF-8 bytes)
+            return false;
+        }
+        if (cp >= u2b.size() || u2b[cp] < 0) {
+            return false;
+        }
+        out.push_back((uint8_t) u2b[cp]);
+    }
+    return !out.empty();
+}
+
+bool qwen35_utf8_has_cyrillic(const std::vector<uint8_t> & bytes) {
+    const size_t n = bytes.size();
+    size_t i = 0;
+    while (i < n) {
+        const uint8_t c0 = bytes[i];
+        uint32_t cp = 0;
+        size_t step = 1;
+        if ((c0 & 0x80u) == 0) {
+            cp = c0;
+            step = 1;
+        } else if ((c0 & 0xE0u) == 0xC0u && i + 1 < n) {
+            const uint8_t c1 = bytes[i + 1];
+            if ((c1 & 0xC0u) != 0x80u) return false;
+            cp = ((uint32_t) (c0 & 0x1Fu) << 6) | (uint32_t) (c1 & 0x3Fu);
+            if (cp < 0x80u) return false;
+            step = 2;
+        } else if ((c0 & 0xF0u) == 0xE0u && i + 2 < n) {
+            const uint8_t c1 = bytes[i + 1];
+            const uint8_t c2 = bytes[i + 2];
+            if ((c1 & 0xC0u) != 0x80u || (c2 & 0xC0u) != 0x80u) return false;
+            cp = ((uint32_t) (c0 & 0x0Fu) << 12) | ((uint32_t) (c1 & 0x3Fu) << 6) | (uint32_t) (c2 & 0x3Fu);
+            if (cp < 0x800u || (cp >= 0xD800u && cp <= 0xDFFFu)) return false;
+            step = 3;
+        } else if ((c0 & 0xF8u) == 0xF0u && i + 3 < n) {
+            const uint8_t c1 = bytes[i + 1];
+            const uint8_t c2 = bytes[i + 2];
+            const uint8_t c3 = bytes[i + 3];
+            if ((c1 & 0xC0u) != 0x80u || (c2 & 0xC0u) != 0x80u || (c3 & 0xC0u) != 0x80u) return false;
+            cp = ((uint32_t) (c0 & 0x07u) << 18) | ((uint32_t) (c1 & 0x3Fu) << 12) |
+                 ((uint32_t) (c2 & 0x3Fu) << 6) | (uint32_t) (c3 & 0x3Fu);
+            if (cp < 0x10000u || cp > 0x10FFFFu) return false;
+            step = 4;
+        } else {
+            return false;
+        }
+        if ((cp >= 0x0400u && cp <= 0x04FFu) ||
+            cp == 0x00A0u || cp == 0x00ABu || cp == 0x00BBu ||
+            cp == 0x00B0u || cp == 0x00B1u || cp == 0x00D7u || cp == 0x00F7u ||
+            (cp >= 0x2010u && cp <= 0x2027u) ||
+            cp == 0x2116u ||
+            (cp >= 0x2190u && cp <= 0x2194u) ||
+            (cp >= 0x2248u && cp <= 0x2265u)) {
+            return true;
+        }
+        i += step;
+    }
+    return false;
+}
+
+bool qwen35_is_all_ascii(const std::vector<uint8_t> & bytes) {
+    if (bytes.empty()) {
+        return false;
+    }
+    for (uint8_t b : bytes) {
+        if (b >= 0x80u) {
+            return false;
+        }
+    }
+    return true;
+}
+
+} // namespace
+
 void llama_model_qwen35::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS,       hparams.f_norm_rms_eps);
     ml.get_key_or_arr(LLM_KV_ROPE_DIMENSION_SECTIONS,    hparams.rope_sections, 4, true);
@@ -142,6 +301,158 @@ void llama_model_qwen35::load_arch_tensors(llama_model_loader & ml) {
     }
     for (int i = n_layer; i < n_layer_all; ++i) {
         load_block_mtp(i);
+    }
+
+    // Online bilingual RU+EN+Code FR-Spec draft LM head (subset of output.weight rows) for graph_mtp.
+    // Populated directly from the GGUF file into a regular device buffer (not RP2) so graph_mtp stays
+    // decoupled from output.weight's buffer layout while sharing output.weight's Hadamard transform.
+    if (qwen35_env_bool_default_true("BMOE_MTP_FRSPEC") &&
+        !ml.no_alloc &&
+        ml.load_mtp &&
+        nf.mtp == 0 &&
+        hparams.n_layer_nextn > 0 &&
+        d2t == nullptr &&
+        output != nullptr &&
+        std::strcmp(output->name, "output.weight") == 0 &&
+        layers[n_layer].nextn.shared_head_head == nullptr) {
+        const int draft_vocab_raw = qwen35_env_clamped_int("BMOE_MTP_FRSPEC_VOCAB", 49152, 4096, (int) n_vocab);
+        const int64_t draft_vocab = (int64_t) ((draft_vocab_raw / 64) * 64);
+        const auto * out_w = ml.get_weight("output.weight");
+        if (draft_vocab >= 4096 && n_vocab > draft_vocab &&
+            out_w && out_w->tensor &&
+            out_w->tensor->ne[0] == n_embd && out_w->tensor->ne[1] == n_vocab &&
+            out_w->idx < ml.files.size() &&
+            ml.files[out_w->idx]->path() != nullptr) {
+            try {
+                const auto t0 = std::chrono::steady_clock::now();
+                const bool byte_encoded =
+                    vocab.get_type() == LLAMA_VOCAB_TYPE_BPE && !vocab.get_escape_whitespaces();
+
+                std::vector<uint8_t> used((size_t) n_vocab, 0);
+                std::vector<int32_t> d2t_ids;
+                d2t_ids.reserve((size_t) draft_vocab);
+                std::vector<uint8_t> decoded;
+                decoded.reserve(64);
+
+                size_t n_special = 0;
+                size_t n_cyr     = 0;
+                size_t n_ascii   = 0;
+
+                // 1) All byte-fallback/first-256, control, user-defined, and EOG tokens.
+                for (int32_t id = 0; id < (int32_t) n_vocab && (int64_t) d2t_ids.size() < draft_vocab; ++id) {
+                    if (id < 256 || vocab.is_control(id) || vocab.is_user_defined(id) || vocab.is_eog(id)) {
+                        used[(size_t) id] = 1;
+                        d2t_ids.push_back(id);
+                        ++n_special;
+                    }
+                }
+
+                // 2) All Cyrillic tokens (U+0400..U+04FF) — in Qwen3.5 99%+ sit above ID 32768.
+                for (int32_t id = 0; id < (int32_t) n_vocab && (int64_t) d2t_ids.size() < draft_vocab; ++id) {
+                    if (used[(size_t) id] || !vocab.is_normal(id)) continue;
+                    if (qwen35_decode_gpt2_token(vocab.token_get_text(id), byte_encoded, decoded) &&
+                        qwen35_utf8_has_cyrillic(decoded)) {
+                        used[(size_t) id] = 1;
+                        d2t_ids.push_back(id);
+                        ++n_cyr;
+                    }
+                }
+
+                // 3) Fill remaining slots with lowest-ID ASCII/code/punctuation tokens (highest BPE frequency).
+                for (int32_t id = 0; id < (int32_t) n_vocab && (int64_t) d2t_ids.size() < draft_vocab; ++id) {
+                    if (used[(size_t) id] || !vocab.is_normal(id)) continue;
+                    if (qwen35_decode_gpt2_token(vocab.token_get_text(id), byte_encoded, decoded) &&
+                        qwen35_is_all_ascii(decoded)) {
+                        used[(size_t) id] = 1;
+                        d2t_ids.push_back(id);
+                        ++n_ascii;
+                    }
+                }
+
+                // 4) Fallback if a small/non-ASCII vocab didn't fill draft_vocab.
+                for (int32_t id = 0; id < (int32_t) n_vocab && (int64_t) d2t_ids.size() < draft_vocab; ++id) {
+                    if (!used[(size_t) id]) {
+                        used[(size_t) id] = 1;
+                        d2t_ids.push_back(id);
+                    }
+                }
+
+                std::sort(d2t_ids.begin(), d2t_ids.end());
+
+                const size_t row_bytes   = ggml_row_size(out_w->tensor->type, n_embd);
+                const size_t total_bytes = (size_t) draft_vocab * row_bytes;
+                llama_file * src_file = ml.files[out_w->idx].get();
+                if ((int64_t) d2t_ids.size() == draft_vocab &&
+                    out_w->offs + (size_t) n_vocab * row_bytes <= src_file->size()) {
+                    // Open a dedicated buffered handle so O_DIRECT works cleanly and ml.files' cursor is untouched.
+                    llama_file read_file(src_file->path(), "rb", /*use_direct_io=*/false);
+                    std::vector<uint8_t> head_buf(total_bytes);
+
+                    // Coalesce contiguous token-ID runs to minimize seeks.
+                    size_t i = 0;
+                    while (i < d2t_ids.size()) {
+                        size_t j = i + 1;
+                        while (j < d2t_ids.size() && d2t_ids[j] == d2t_ids[j - 1] + 1) {
+                            ++j;
+                        }
+                        const size_t run_rows = j - i;
+                        read_file.seek(out_w->offs + (size_t) d2t_ids[i] * row_bytes, SEEK_SET);
+                        read_file.read_raw(head_buf.data() + i * row_bytes, run_rows * row_bytes);
+                        i = j;
+                    }
+
+                    ggml_backend_dev_t dev_out = dev_output();
+                    ggml_backend_buffer_type_t buft = dev_out
+                        ? ggml_backend_dev_buffer_type(dev_out)
+                        : ggml_backend_cpu_buffer_type();
+
+                    ggml_init_params init_params = {
+                        /*.mem_size   =*/ ggml_tensor_overhead() * 2,
+                        /*.mem_buffer =*/ NULL,
+                        /*.no_alloc   =*/ true,
+                    };
+                    ggml_context_ptr fr_ctx { ggml_init(init_params) };
+                    if (fr_ctx) {
+                        ggml_tensor * t_d2t  = ggml_new_tensor_1d(fr_ctx.get(), GGML_TYPE_I32, draft_vocab);
+                        ggml_set_name(t_d2t, "mtp_d2t");
+                        ggml_tensor * t_head = ggml_new_tensor_2d(fr_ctx.get(), out_w->tensor->type, n_embd, draft_vocab);
+                        ggml_set_name(t_head, "mtp_head.weight");
+
+                        ggml_backend_buffer_ptr fr_buf { ggml_backend_alloc_ctx_tensors_from_buft(fr_ctx.get(), buft) };
+                        if (fr_buf && t_head->nb[1] == row_bytes) {
+                            ggml_backend_buffer_set_usage(fr_buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+                            ggml_backend_tensor_set(t_d2t,  d2t_ids.data(),  0, d2t_ids.size() * sizeof(int32_t));
+                            ggml_backend_tensor_set(t_head, head_buf.data(), 0, head_buf.size());
+
+                            mtp_d2t        = t_d2t;
+                            mtp_head       = t_head;
+                            mtp_frspec_ctx = std::move(fr_ctx);
+                            mtp_frspec_buf = std::move(fr_buf);
+
+                            const double ms = std::chrono::duration<double, std::milli>(
+                                std::chrono::steady_clock::now() - t0).count();
+                            LLAMA_LOG_INFO(
+                                "%s: QWEN35 MTP FR-Spec enabled: draft_vocab=%lld/%lld "
+                                "(special=%zu, cyr=%zu, ascii=%zu), type=%s, buft=%s, %.2f MiB, %.1f ms, hadamard=%s\n",
+                                __func__,
+                                (long long) draft_vocab, (long long) n_vocab,
+                                n_special, n_cyr, n_ascii,
+                                ggml_type_name(out_w->tensor->type),
+                                ggml_backend_buffer_name(mtp_frspec_buf.get()),
+                                ggml_backend_buffer_get_size(mtp_frspec_buf.get()) / (1024.0 * 1024.0),
+                                ms,
+                                hdmd.weight_blocks.count("output.weight") ? "yes" : "no");
+                        } else {
+                            LLAMA_LOG_WARN("%s: QWEN35 MTP FR-Spec buffer allocation failed on %s; using full output.weight\n",
+                                    __func__, ggml_backend_buft_name(buft));
+                        }
+                    }
+                }
+            } catch (const std::exception & e) {
+                LLAMA_LOG_WARN("%s: QWEN35 MTP FR-Spec disabled (%s); using full output.weight\n",
+                        __func__, e.what());
+            }
+        }
     }
 }
 
@@ -458,6 +769,9 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn_linear(
     cb(state, "state_predelta", il);
 
     ggml_tensor * conv_output_proper = ggml_ssm_conv(ctx0, conv_input, conv_kernel);
+    if (tree_n >= 2 && n_seqs == 1 && n_seq_tokens == tree_n) {
+        register_tree_ssm_conv(conv_output_proper);
+    }
     cb(conv_output_proper, "conv_output_raw", il);
 
     ggml_tensor * conv_output_silu = ggml_silu(ctx0, conv_output_proper);
@@ -701,19 +1015,52 @@ llama_model_qwen35::graph_mtp::graph_mtp(const llm_graph_params & params)
     if (model.d2t) {
         GGML_ASSERT(head_w->ne[1] == model.d2t->ne[0] && "QWEN MTP: selected LM head output dimension must match d2t draft vocabulary size");
     }
-    cur = build_lora_mm(head_w, cur);
+    ggml_tensor * d2t_map = model.d2t;
+    if (!layer.nextn.shared_head_head && !model.d2t && model.mtp_head && model.mtp_d2t) {
+        // Online FR-Spec draft LM head: apply the exact same Hadamard rotation as model.output.
+        ggml_tensor * cur_mm = build_hadamard_input(model.output, cur);
+        cur = ggml_mul_mat_ext(ctx0, model.mtp_head, cur_mm,
+                get_weight_scale(model.output), get_input_scale(model.output));
+        prec_policy.apply(cur, model.output);
+        d2t_map = model.mtp_d2t;
+    } else {
+        cur = build_lora_mm(head_w, cur);
+    }
     cb(cur, "result_output", -1);
 
-    if (model.d2t) {
+    if (d2t_map) {
         const int64_t n_draft_vocab = cur->ne[0];
         const int64_t n_outputs     = cur->ne[1];
         const int64_t n_vocab_full  = (int64_t) model.vocab.n_tokens();
 
+        const bool use_gpu_topk =
+            d2t_map == model.mtp_d2t &&
+            n_outputs > 0 &&
+            samplers.empty() &&
+            qwen35_env_bool_default_true("BMOE_MTP_GPU_TOPK") &&
+            std::getenv("BMOE_NO_MTP_FAST_SAMPLE") == nullptr;
+
+        if (use_gpu_topk) {
+            constexpr int32_t k_topk = 4;
+            ggml_tensor * probs     = ggml_soft_max(ctx0, cur);
+            ggml_tensor * top_idx   = ggml_top_k(ctx0, probs, k_topk);
+            ggml_tensor * probs_3d  = ggml_reshape_3d(ctx0, probs, 1, n_draft_vocab, n_outputs);
+            ggml_tensor * top_probs = ggml_reshape_2d(ctx0, ggml_get_rows(ctx0, probs_3d, top_idx), k_topk, n_outputs);
+            cb(top_idx,   "result_draft_topk_ids",   -1);
+            cb(top_probs, "result_draft_topk_probs", -1);
+            res->t_draft_topk_ids   = top_idx;
+            res->t_draft_topk_probs = top_probs;
+            res->t_logits           = nullptr;
+            ggml_build_forward_expand(gf, top_idx);
+            ggml_build_forward_expand(gf, top_probs);
+            return;
+        }
+
         ggml_tensor * logits = ggml_fill(ctx0,
                 ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, 1, n_vocab_full, n_outputs), -INFINITY);
         cur = ggml_set_rows(ctx0, logits,
-                ggml_reshape_3d(ctx0, cur,       1,             n_draft_vocab, n_outputs),
-                ggml_reshape_3d(ctx0, model.d2t, n_draft_vocab, 1,             1));
+                ggml_reshape_3d(ctx0, cur,     1,             n_draft_vocab, n_outputs),
+                ggml_reshape_3d(ctx0, d2t_map, n_draft_vocab, 1,             1));
         cur = ggml_reshape_2d(ctx0, cur, n_vocab_full, n_outputs);
         cb(cur, "result_output_d2t", -1);
     }

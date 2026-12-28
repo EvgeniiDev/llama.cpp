@@ -26,6 +26,7 @@
 #define GGML_TYPE_BF16    30u
 #define GGML_TYPE_TQ1_0   34u
 #define GGML_TYPE_TQ2_0   35u
+#define GGML_TYPE_PTQ1_0  143u
 #define GGML_TYPE_MXFP4   39u
 #define GGML_TYPE_NVFP4   40u
 #define GGML_TYPE_Q1_0    41u

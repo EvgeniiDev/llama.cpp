@@ -95,6 +95,36 @@ void common_speculative_draft(common_speculative * spec);
 // informs the speculative context that n_accepted tokens were accepted by the target model
 void common_speculative_accept(common_speculative * spec, llama_seq_id, uint16_t n_accepted);
 
+// Tree speculation (DFS-ordered tree rooted at id_last, index 0)
+struct common_speculative_tree {
+    std::vector<llama_token> tokens;  // [M_pad], index 0 is root (id_last); indices >= n_real are dummy padding leaves
+    std::vector<int32_t>     parents; // [M_pad], parents[0] = -1, 0 <= parents[i] < i
+    std::vector<int32_t>     depths;  // [M_pad], depths[0] = 0, depths[i] = depths[parents[i]] + 1
+    int32_t                  n_real = 0; // number of real nodes (indices 0..n_real-1)
+};
+
+bool common_speculative_draft_tree(
+        common_speculative * spec,
+        llama_seq_id seq_id,
+        llama_pos pos0,
+        llama_token id_last,
+        int32_t max_nodes,
+        int32_t max_depth,
+        int32_t max_width,
+        float   branch_p,
+        float   p_min,
+        common_speculative_tree & out);
+
+// Catch up the MTP draft context on a winning tree path using non-contiguous target h_nextn_dev rows.
+// keep_node_ids[0..n_keep-1] are node indices in the target's last tree verify batch (keep_node_ids[0] == 0).
+bool common_speculative_process_tree_rows(
+        common_speculative * spec,
+        llama_seq_id seq_id,
+        llama_pos pos0,
+        const llama_token * path_tokens,
+        const int32_t * keep_node_ids,
+        int32_t n_keep);
+
 // (optional) get/set internal state
 bool common_speculative_get_state(common_speculative * spec, llama_seq_id seq_id, std::vector<uint8_t> & data);
 void common_speculative_set_state(common_speculative * spec, llama_seq_id seq_id, const std::vector<uint8_t> & data);

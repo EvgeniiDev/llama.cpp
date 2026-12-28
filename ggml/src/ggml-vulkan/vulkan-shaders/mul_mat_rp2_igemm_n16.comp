@@ -1,0 +1,184 @@
+#version 450
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_control_flow_attributes : require
+
+#ifdef RP2_BM32
+#define BM 32
+#define WG_SIZE 64
+#else
+#define BM 64
+#define WG_SIZE 128
+#endif
+#define BN 16
+#define STRIDE_V4 9
+
+layout(local_size_x = WG_SIZE) in;
+
+layout(binding = 0) readonly buffer A { uvec4 data_a[]; };
+layout(binding = 1) readonly buffer S { float16_t data_s[]; };
+layout(binding = 2) readonly buffer B { uvec4 data_b[]; };
+layout(binding = 3) readonly buffer BDS { float data_b_ds[]; };
+layout(binding = 4) writeonly buffer D { float data_d[]; };
+
+layout(push_constant) uniform PC {
+    uint M;
+    uint N;
+    uint K;
+    uint pad;
+} pc;
+
+shared uvec4 sh_a[BM * STRIDE_V4];
+shared uvec4 sh_b[BN * STRIDE_V4];
+shared float sh_da[BM];
+shared float sh_db[BN];
+shared float sh_sb[BN];
+shared float sh_out[BM * BN];
+
+void main() {
+    const uint wg_m = gl_WorkGroupID.x;
+    const uint k_split_id = gl_WorkGroupID.y;
+    const uint k_splits = gl_NumWorkGroups.y;
+    const uint m_base = wg_m * uint(BM);
+    if (m_base >= pc.M) {
+        return;
+    }
+
+    const uint tid = gl_LocalInvocationID.x;
+    const uint sg = gl_SubgroupID;
+    const uint lane = gl_SubgroupInvocationID;
+    const uint nbpr = pc.K >> 7u;
+    const uint b_stride_v4 = pc.K >> 4u;
+
+    const uint ib_per_split = (nbpr + k_splits - 1u) / k_splits;
+    const uint ib_start = k_split_id * ib_per_split;
+    const uint ib_end   = min(nbpr, ib_start + ib_per_split);
+    if (ib_start >= ib_end) {
+        return;
+    }
+
+    const uint t_row = tid >> 1u;
+    const uint t_hlf = tid & 1u;
+
+#ifdef RP2_BM32
+    const uint wg_m64 = wg_m >> 1u;
+    const uint r_half = (wg_m & 1u) << 5u; // 0 or 32
+    uint a_idx = (wg_m64 * nbpr + ib_start) * 128u + (r_half << 1u) + tid;
+    uint s_idx = (wg_m64 * nbpr + ib_start) * 64u + r_half + tid;
+    const uint b_col0 = tid >> 3u; // 0..7 (+0 and +8)
+    const uint b_v4   = tid & 7u;  // 0..7
+    uint b_idx0 = b_col0 * b_stride_v4 + (ib_start << 3u) + b_v4;
+    const bool b_ok0 = b_col0 < pc.N;
+    const bool b_ok1 = (b_col0 + 8u) < pc.N;
+#else
+    uint a_idx = (wg_m * nbpr + ib_start) * 128u + tid;
+    uint s_idx = (wg_m * nbpr + ib_start) * 64u + tid;
+    const uint b_col = tid >> 3u; // 0..15
+    const uint b_v4  = tid & 7u;  // 0..7
+    uint b_idx = b_col * b_stride_v4 + (ib_start << 3u) + b_v4;
+    const bool b_ok = b_col < pc.N;
+#endif
+
+    // Verified Apple M5 16x16x16 U8xS8->S32 accumulator lane mapping
+    const uint acc_row0 = (lane & 6u) | ((lane >> 1u) & 8u);
+    const uint acc_col0 = ((lane & 1u) << 2u) | (lane & 8u);
+
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc_f =
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+
+    uvec4 cur_a = data_a[a_idx];
+    float cur_da = (tid < uint(BM)) ? float(data_s[s_idx]) : 0.0;
+#ifdef RP2_BM32
+    uvec4 cb0 = b_ok0 ? data_b[b_idx0] : uvec4(0u);
+    uvec4 cb1 = b_ok1 ? data_b[b_idx0 + 8u * b_stride_v4] : uvec4(0u);
+#else
+    uvec4 cur_b = b_ok ? data_b[b_idx] : uvec4(0u);
+#endif
+
+    const uint sb_base = pc.N * nbpr;
+
+    for (uint ib = ib_start; ib < ib_end; ++ib) {
+        const uint dst = t_row * STRIDE_V4 + (t_hlf << 2u);
+        sh_a[dst + 0u] = uvec4(cur_a.x & 0x03030303u, (cur_a.x >> 2u) & 0x03030303u, (cur_a.x >> 4u) & 0x03030303u, (cur_a.x >> 6u) & 0x03030303u);
+        sh_a[dst + 1u] = uvec4(cur_a.y & 0x03030303u, (cur_a.y >> 2u) & 0x03030303u, (cur_a.y >> 4u) & 0x03030303u, (cur_a.y >> 6u) & 0x03030303u);
+        sh_a[dst + 2u] = uvec4(cur_a.z & 0x03030303u, (cur_a.z >> 2u) & 0x03030303u, (cur_a.z >> 4u) & 0x03030303u, (cur_a.z >> 6u) & 0x03030303u);
+        sh_a[dst + 3u] = uvec4(cur_a.w & 0x03030303u, (cur_a.w >> 2u) & 0x03030303u, (cur_a.w >> 4u) & 0x03030303u, (cur_a.w >> 6u) & 0x03030303u);
+        if (tid < uint(BM)) {
+            sh_da[tid] = cur_da;
+        }
+
+#ifdef RP2_BM32
+        sh_b[b_col0 * STRIDE_V4 + b_v4] = cb0;
+        sh_b[(b_col0 + 8u) * STRIDE_V4 + b_v4] = cb1;
+#else
+        sh_b[b_col * STRIDE_V4 + b_v4] = cur_b;
+#endif
+        if (tid < 16u) {
+            if (tid < pc.N) {
+                sh_db[tid] = data_b_ds[tid * nbpr + ib];
+                sh_sb[tid] = data_b_ds[sb_base + tid * nbpr + ib];
+            } else {
+                sh_db[tid] = 0.0;
+                sh_sb[tid] = 0.0;
+            }
+        }
+
+        barrier();
+
+        if (ib + 1u < ib_end) {
+            a_idx += 128u;
+            s_idx += 64u;
+            cur_a = data_a[a_idx];
+            if (tid < uint(BM)) {
+                cur_da = float(data_s[s_idx]);
+            }
+#ifdef RP2_BM32
+            b_idx0 += 8u;
+            cb0 = b_ok0 ? data_b[b_idx0] : uvec4(0u);
+            cb1 = b_ok1 ? data_b[b_idx0 + 8u * b_stride_v4] : uvec4(0u);
+#else
+            b_idx += 8u;
+            cur_b = b_ok ? data_b[b_idx] : uvec4(0u);
+#endif
+        }
+
+        coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc_i =
+            coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0);
+        const uint a_sg_base = sg * 16u * STRIDE_V4;
+        [[unroll]] for (uint ks = 0u; ks < 8u; ++ks) {
+            coopmat<uint8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> ma;
+            coopmat<int8_t,  gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> mb;
+            coopMatLoad(ma, sh_a, a_sg_base + ks, STRIDE_V4, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(mb, sh_b, ks,             STRIDE_V4, gl_CooperativeMatrixLayoutColumnMajor);
+            acc_i = coopMatMulAdd(ma, mb, acc_i);
+        }
+
+        const float da0 = sh_da[sg * 16u + acc_row0];
+        const float da1 = sh_da[sg * 16u + acc_row0 + 1u];
+        const vec4 db = vec4(sh_db[acc_col0], sh_db[acc_col0 + 1u], sh_db[acc_col0 + 2u], sh_db[acc_col0 + 3u]);
+        const vec4 sb = vec4(sh_sb[acc_col0], sh_sb[acc_col0 + 1u], sh_sb[acc_col0 + 2u], sh_sb[acc_col0 + 3u]);
+        [[unroll]] for (uint e = 0u; e < 4u; ++e) {
+            acc_f[e]      = fma(float(acc_i[e])      - sb[e], da0 * db[e], acc_f[e]);
+            acc_f[e + 4u] = fma(float(acc_i[e + 4u]) - sb[e], da1 * db[e], acc_f[e + 4u]);
+        }
+
+        barrier();
+    }
+
+    coopMatStore(acc_f, sh_out, sg * 16u, BM, gl_CooperativeMatrixLayoutColumnMajor);
+    barrier();
+
+    const uint split_off = k_split_id * pc.M * pc.N;
+    for (uint i = tid; i < uint(BM * BN); i += uint(WG_SIZE)) {
+        const uint r = i % uint(BM);
+        const uint c = i / uint(BM);
+        if (m_base + r < pc.M && c < pc.N) {
+            data_d[split_off + c * pc.M + m_base + r] = sh_out[i];
+        }
+    }
+}

@@ -1,0 +1,280 @@
+#version 450
+
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+#include "mul_mat_vec_base.glsl"
+
+layout (binding = 0) readonly buffer A_U32 { uint data_a_u32[]; };
+
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+
+FLOAT_TYPE temp[NUM_COLS][NUM_ROWS];
+
+const uint QH_POW3_PACKED = 1u | (3u << 8) | (9u << 16) | (27u << 24);
+
+// "Magic-float" SWAR base-3 decode for PTQ1_0 (Apple M5 AGX: zero int->float convert, zero imul).
+//
+// Two 16-bit lanes in one uint32: W = (0x5400 | y_lo) | ((0x5400 | y_hi) << 16).
+// Interpreted via unpackFloat2x16(W), each lane is exact IEEE half 64.0 + y/16.0.
+// One decoder step y' = (3 * y) mod 256 for BOTH lanes simultaneously:
+//     W' = (W + (W << 1)) & 0x54FF54FF
+// (3 * 0x5400 = 0xFC00, no carry between lanes since 0xFC00 + 3*255 < 0x10000,
+//  and 0xFC00 & 0x5400 = 0x5400 preserves the exponent).
+const uint PTQ1_MAGIC = 0x54005400u;
+const uint PTQ1_MASK  = 0x54FF54FFu;
+
+// n == 1 (P1): Trit telescoping in FP32 with f16 V sources (~61 instr/row vs ~110):
+//   sum_k b_k (t_k - 1) = (1/16) sum_{k=0..5} c_k V_k - 9 sum_k b_k
+void calc_block_n1(
+        const uint a_offset, const uint b_offset,
+        const uint itid, const uint qh_shift, const uint qh_pow3,
+        const uint i, const uint num_blocks_per_row,
+        const uint first_row, const uint num_rows) {
+    if (i >= num_blocks_per_row) {
+        return;
+    }
+
+    const uint y_base = b_offset + i * QUANT_K + itid;
+
+    FLOAT_TYPE ca[6], cb[6], cc[6], cq[2];
+    FLOAT_TYPE ksum;
+    {
+        const uint yb = y_base;
+        FLOAT_TYPE ba[5], bb[5], bc[5];
+        [[unroll]] for (uint k = 0; k < 5; ++k) {
+            ba[k] = FLOAT_TYPE(data_b[yb +       16u * k]);
+            bb[k] = FLOAT_TYPE(data_b[yb +  8u + 16u * k]);
+            bc[k] = FLOAT_TYPE(data_b[yb + 80u +  8u * k]);
+        }
+        const FLOAT_TYPE bq = FLOAT_TYPE(data_b[yb + 120u]);
+
+        const FLOAT_TYPE s16 = FLOAT_TYPE(0.0625);
+        ca[0] = FLOAT_TYPE(3.0) * s16 * ba[0];
+        cb[0] = FLOAT_TYPE(3.0) * s16 * bb[0];
+        cc[0] = FLOAT_TYPE(3.0) * s16 * bc[0];
+        [[unroll]] for (uint k = 1; k < 5; ++k) {
+            ca[k] = s16 * fma(FLOAT_TYPE(3.0), ba[k], -ba[k - 1]);
+            cb[k] = s16 * fma(FLOAT_TYPE(3.0), bb[k], -bb[k - 1]);
+            cc[k] = s16 * fma(FLOAT_TYPE(3.0), bc[k], -bc[k - 1]);
+        }
+        ca[5] = -s16 * ba[4];
+        cb[5] = -s16 * bb[4];
+        cc[5] = -s16 * bc[4];
+        cq[0] = FLOAT_TYPE(3.0) * s16 * bq;
+        cq[1] = -s16 * bq;
+
+        const FLOAT_TYPE sumb = ((ba[0] + ba[1]) + (ba[2] + ba[3])) + ((bb[0] + bb[1]) + (bb[2] + bb[3]))
+                              + ((bc[0] + bc[1]) + (bc[2] + bc[3])) + ((ba[4] + bb[4]) + (bc[4] + bq));
+        ksum = FLOAT_TYPE(9.0) * sumb;
+    }
+
+    // P2: pointer-increment u32 A-loads (zero imad/row, 4-way L1 coalesced) + branchless 1-row prefetch + advance wa/wb before FMA
+    const uint stride7 = num_blocks_per_row * 7u;
+    const uint b_sh    = (itid & 3u) << 3u;
+    uint base_qh       = (a_offset + first_row * num_blocks_per_row + i) * 7u;
+    uint base_q        = base_qh + (itid >> 2u);
+
+    uint nw_a  = data_a_u32[base_q];
+    uint nw_b  = data_a_u32[base_q + 2u];
+    uint nw_c  = data_a_u32[base_q + 4u];
+    uint nqh_d = data_a_u32[base_qh + 6u];
+
+    [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+        const uint w_a  = nw_a;
+        const uint w_b  = nw_b;
+        const uint w_c  = nw_c;
+        const uint qh_d = nqh_d;
+
+        // Branchless prefetch clamp for last row (avoids dynamic branch / loop cf drain on tail workgroup)
+        const uint adv = (n + 1u < num_rows) ? stride7 : 0u;
+        base_q  += adv;
+        base_qh += adv;
+        if (n + 1u < NUM_ROWS) {
+            nw_a  = data_a_u32[base_q];
+            nw_b  = data_a_u32[base_q + 2u];
+            nw_c  = data_a_u32[base_q + 4u];
+            nqh_d = data_a_u32[base_qh + 6u];
+        }
+
+        const uint qa = bitfieldExtract(w_a, int(b_sh), 8);
+        const uint qb = bitfieldExtract(w_b, int(b_sh), 8);
+        const uint qc = bitfieldExtract(w_c, int(b_sh), 8);
+        const FLOAT_TYPE d = FLOAT_TYPE(unpackHalf2x16(qh_d).y);
+        const uint yq = ((qh_d >> qh_shift) * qh_pow3) & 0xFFu;
+
+        uint wa = pack32(u16vec2(uint16_t(qa), uint16_t(qb))) | PTQ1_MAGIC;
+        uint wb = pack32(u16vec2(uint16_t(qc), uint16_t(yq))) | PTQ1_MAGIC;
+
+        FLOAT_TYPE acc = -ksum;
+        [[unroll]] for (uint k = 0; k < 6; ++k) {
+            const f16vec2 va = unpackFloat2x16(wa);
+            const f16vec2 vb = unpackFloat2x16(wb);
+            if (k < 5) {
+                wa = (wa + (wa << 1)) & PTQ1_MASK;
+                wb = (wb + (wb << 1)) & PTQ1_MASK;
+            }
+            acc = fma(ca[k], FLOAT_TYPE(va.x), acc);
+            acc = fma(cb[k], FLOAT_TYPE(va.y), acc);
+            acc = fma(cc[k], FLOAT_TYPE(vb.x), acc);
+            if (k < 2) {
+                acc = fma(cq[k], FLOAT_TYPE(vb.y), acc);
+            }
+        }
+
+        temp[0][n] = fma(d, acc, temp[0][n]);
+    }
+}
+
+const uint16_t QH_POW3[4] = uint16_t[4](uint16_t(1), uint16_t(3), uint16_t(9), uint16_t(27));
+
+// n >= 2 (P3, MTP verify): 16-bit 0x3C00 decode on orig's low-GPR path (<= 181 GPRs, 0 int->float converts).
+// q3 = q * 3 -> bits [9:8] hold trit t in {0,1,2}.
+// 0x3C00 + ((q3 & 0x0300) << 1) -> exact IEEE FP16 {1.0, 1.5, 2.0} = 1.0 + 0.5*t!
+// With bv = 2*B and sumb3 = 3*sumb: dot(2*B, 1.0 + 0.5*t) - 3*sumb = dot(B, t - 1).
+void calc_block_vec16(
+        const uint a_offset, const uint b_offset,
+        const uint itid, const uint qh_idx, const uint16_t qh_pow3,
+        const uint i, const uint num_blocks_per_row,
+        const uint first_row, const uint num_rows) {
+    if (i >= num_blocks_per_row) {
+        return;
+    }
+
+    const uint y_base = b_offset + i * QUANT_K + itid;
+
+    f16vec4 bv0[NUM_COLS];
+    f16vec4 bv1[NUM_COLS];
+    f16vec4 bv2[NUM_COLS];
+    f16vec4 bv3[NUM_COLS];
+    float16_t sumb3[NUM_COLS];
+    [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+        const uint yb = j * p.batch_stride_b + y_base;
+        const f16vec4 r0 = f16vec4(float16_t(data_b[yb +   0u]), float16_t(data_b[yb +  16u]), float16_t(data_b[yb +  32u]), float16_t(data_b[yb +  48u]));
+        const f16vec4 r1 = f16vec4(float16_t(data_b[yb +   8u]), float16_t(data_b[yb +  24u]), float16_t(data_b[yb +  40u]), float16_t(data_b[yb +  56u]));
+        const f16vec4 r2 = f16vec4(float16_t(data_b[yb +  80u]), float16_t(data_b[yb +  88u]), float16_t(data_b[yb +  96u]), float16_t(data_b[yb + 104u]));
+        const f16vec4 r3 = f16vec4(float16_t(data_b[yb +  64u]), float16_t(data_b[yb +  72u]), float16_t(data_b[yb + 112u]), float16_t(data_b[yb + 120u]));
+        const f16vec4 bs = (r0 + r1) + (r2 + r3);
+        sumb3[j] = float16_t(3.0) * ((bs.x + bs.y) + (bs.z + bs.w));
+        bv0[j] = r0 + r0;
+        bv1[j] = r1 + r1;
+        bv2[j] = r2 + r2;
+        bv3[j] = r3 + r3;
+    }
+
+    const uint16_t C3C00 = uint16_t(0x3C00);
+    uint ib = a_offset + first_row * num_blocks_per_row + i;
+    [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+        const u16vec3 q = u16vec3(
+            uint16_t(data_a[ib].qs[itid]),
+            uint16_t(data_a[ib].qs[8u + itid]),
+            uint16_t(data_a[ib].qs[16u + itid]));
+        const uint16_t qh_byte = uint16_t(data_a[ib].qh[qh_idx]);
+        const FLOAT_TYPE d = FLOAT_TYPE(data_a[ib].d);
+        ib += num_blocks_per_row;
+
+        // 16-bit 0x3C00 decode with streaming sumq[j] (kills t0..t4 immediately -> target <= 160 GPRs / 640 threads!)
+        float16_t sumq[NUM_COLS];
+
+        u16vec3 q3 = q * uint16_t(3);
+        u16vec3 q_lo = q3 & uint16_t(255);
+        const f16vec3 t0 = uint16BitsToFloat16(C3C00 + ((q3 - q_lo) << uint16_t(1)));
+        const uint16_t qh3 = ((qh_byte * qh_pow3) & uint16_t(255)) * uint16_t(3);
+        const float16_t wh = uint16BitsToFloat16(C3C00 + ((qh3 - (qh3 & uint16_t(255))) << uint16_t(1)));
+        [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+            float16_t s = fma(bv0[j].x, t0.x, -sumb3[j]);
+            s = fma(bv1[j].x, t0.y, s);
+            s = fma(bv2[j].x, t0.z, s);
+            sumq[j] = fma(bv3[j].w, wh, s);
+        }
+
+        q3 = q_lo * uint16_t(3);
+        q_lo = q3 & uint16_t(255);
+        const f16vec3 t1 = uint16BitsToFloat16(C3C00 + ((q3 - q_lo) << uint16_t(1)));
+        [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+            float16_t s = fma(bv0[j].y, t1.x, sumq[j]);
+            s = fma(bv1[j].y, t1.y, s);
+            sumq[j] = fma(bv2[j].y, t1.z, s);
+        }
+
+        q3 = q_lo * uint16_t(3);
+        q_lo = q3 & uint16_t(255);
+        const f16vec3 t2 = uint16BitsToFloat16(C3C00 + ((q3 - q_lo) << uint16_t(1)));
+        [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+            float16_t s = fma(bv0[j].z, t2.x, sumq[j]);
+            s = fma(bv1[j].z, t2.y, s);
+            sumq[j] = fma(bv2[j].z, t2.z, s);
+        }
+
+        q3 = q_lo * uint16_t(3);
+        q_lo = q3 & uint16_t(255);
+        const f16vec3 t3 = uint16BitsToFloat16(C3C00 + ((q3 - q_lo) << uint16_t(1)));
+        [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+            float16_t s = fma(bv0[j].w, t3.x, sumq[j]);
+            s = fma(bv1[j].w, t3.y, s);
+            sumq[j] = fma(bv2[j].w, t3.z, s);
+        }
+
+        q3 = q_lo * uint16_t(3);
+        q_lo = q3 & uint16_t(255);
+        const f16vec3 t4 = uint16BitsToFloat16(C3C00 + ((q3 - q_lo) << uint16_t(1)));
+        [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+            float16_t s = fma(bv3[j].x, t4.x, sumq[j]);
+            s = fma(bv3[j].y, t4.y, s);
+            s = fma(bv3[j].z, t4.z, s);
+            temp[j][n] = fma(d, FLOAT_TYPE(s), temp[j][n]);
+        }
+    }
+}
+
+void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
+    uint a_offset, b_offset, d_offset;
+    get_offsets(a_offset, b_offset, d_offset);
+#ifdef MUL_MAT_ID
+    if (expert_skip) {
+        store_zero_skipped(d_offset, first_row, num_rows, gl_LocalInvocationID.x);
+        return;
+    }
+#endif
+
+    const uint num_blocks_per_row = p.ncols / QUANT_K;
+
+    // 8 threads per 128-weight block_ptq1_0 (16 weights per thread)
+    const uint it_size = gl_WorkGroupSize.x >> 3u;
+    const uint tid = gl_LocalInvocationID.x;
+    const uint itid = tid & 7u;
+    const uint ix = tid >> 3u;
+
+    const uint qh_shift = (itid & 1u) * 8u;
+    const uint qh_pow3 = (QH_POW3_PACKED >> (8u * (itid >> 1u))) & 0xFFu;
+
+    [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+        [[unroll]] for (uint n = 0; n < NUM_ROWS; ++n) {
+            temp[j][n] = FLOAT_TYPE(0);
+        }
+    }
+
+    for (uint i0 = 0; i0 < num_blocks_per_row; i0 += it_size) {
+        if (NUM_COLS == 1) {
+            calc_block_n1(a_offset, b_offset, itid, qh_shift, qh_pow3, i0 + ix, num_blocks_per_row, first_row, num_rows);
+        } else {
+            calc_block_vec16(a_offset, b_offset, itid, itid & 1u, QH_POW3[itid >> 1u], i0 + ix, num_blocks_per_row, first_row, num_rows);
+        }
+    }
+
+    reduce_result(temp, d_offset, first_row, num_rows, tid);
+}
+
+void main() {
+    const uint first_row = NUM_ROWS * (gl_WorkGroupID.x + gl_NumWorkGroups.x * gl_WorkGroupID.z);
+
+    if (first_row + NUM_ROWS <= p.stride_d) {
+        compute_outputs(first_row, NUM_ROWS);
+    } else {
+        if (first_row >= p.stride_d) {
+            return;
+        }
+        compute_outputs(first_row, p.stride_d - first_row);
+    }
+}

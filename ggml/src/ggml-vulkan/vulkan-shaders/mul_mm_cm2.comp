@@ -170,6 +170,11 @@ layout(buffer_reference, std430, buffer_reference_align = 1) buffer decodeBufA {
 };
 
 float16_t mmDecodeA(const in decodeBufA bl_in, const in uint blockCoords[2], const in uint coordInBlock[2]) {
+    // Workaround for Mesa decode_block_deref()/find_decode_deref(): emit an unreachable
+    // deref of bl_in with its declared decodeBufA type (size = MmABlockBytes) first so
+    // Mesa infers the real block stride instead of case GGML_TYPE_Q1_0 (18 B).
+    // Folded away to zero instructions after inlining (block_size[0] == 1 => coordInBlock[0] == 0).
+    if (coordInBlock[0] == 0xFFFFFFFFu) { return float16_t(bl_in.raw[0]); }
     switch (MmTypeA) {
     case GGML_TYPE_Q1_0:  return dequantFuncQ1_0 (decodeBufQ1_0 (bl_in), blockCoords, coordInBlock);
     case GGML_TYPE_Q2_0:  return dequantFuncQ2_0 (decodeBufQ2_0 (bl_in), blockCoords, coordInBlock);
@@ -182,6 +187,7 @@ float16_t mmDecodeA(const in decodeBufA bl_in, const in uint blockCoords[2], con
     case GGML_TYPE_Q3_K:  return dequantFuncQ3_K (decodeBufQ3_K (bl_in), blockCoords, coordInBlock);
     case GGML_TYPE_Q6_K:  return dequantFuncQ6_K (decodeBufQ6_K (bl_in), blockCoords, coordInBlock);
     case GGML_TYPE_TQ1_0: return dequantFuncTQ1_0(decodeBufTQ1_0(bl_in), blockCoords, coordInBlock);
+    case GGML_TYPE_PTQ1_0: return dequantFuncPTQ1_0(decodeBufPTQ1_0(bl_in), blockCoords, coordInBlock);
     case GGML_TYPE_TQ2_0: return dequantFuncTQ2_0(decodeBufTQ2_0(bl_in), blockCoords, coordInBlock);
     default:              return float16_t(0);
     }
@@ -189,6 +195,7 @@ float16_t mmDecodeA(const in decodeBufA bl_in, const in uint blockCoords[2], con
 
 #ifdef GGML_VULKAN_COOPMAT2_DECODE_VECTOR
 f16vec4 mmDecodeA_v(const in decodeBufA bl_in, const in uint blockCoords[2], const in uint coordInBlock[2]) {
+    if (coordInBlock[0] == 0xFFFFFFFFu) { return f16vec4(float16_t(bl_in.raw[0])); }
     switch (MmTypeA) {
     case GGML_TYPE_Q1_0:  return dequantFuncQ1_0_v (decodeBufQ1_0 (bl_in), blockCoords, coordInBlock);
     case GGML_TYPE_Q2_0:  return dequantFuncQ2_0_v (decodeBufQ2_0 (bl_in), blockCoords, coordInBlock);
@@ -201,6 +208,7 @@ f16vec4 mmDecodeA_v(const in decodeBufA bl_in, const in uint blockCoords[2], con
     case GGML_TYPE_Q3_K:  return dequantFuncQ3_K_v (decodeBufQ3_K (bl_in), blockCoords, coordInBlock);
     case GGML_TYPE_Q6_K:  return dequantFuncQ6_K_v (decodeBufQ6_K (bl_in), blockCoords, coordInBlock);
     case GGML_TYPE_TQ1_0: return dequantFuncTQ1_0_v(decodeBufTQ1_0(bl_in), blockCoords, coordInBlock);
+    case GGML_TYPE_PTQ1_0: return dequantFuncPTQ1_0_v(decodeBufPTQ1_0(bl_in), blockCoords, coordInBlock);
     case GGML_TYPE_TQ2_0: return dequantFuncTQ2_0_v(decodeBufTQ2_0(bl_in), blockCoords, coordInBlock);
     default:              return f16vec4(0);
     }

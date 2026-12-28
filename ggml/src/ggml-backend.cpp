@@ -1214,6 +1214,9 @@ struct ggml_backend_sched_split {
     int inputs_capacity;
     // graph view of this split
     struct ggml_cgraph graph;
+    // Wave 3.5 (MP-3.1): 2-slot ping-pong MoE expert staging for large-batch prefill
+    bool prefill_pp_hoist_next;
+    bool prefill_pp_cont;
 };
 
 struct ggml_backend_sched {
@@ -1287,6 +1290,10 @@ struct ggml_backend_sched {
     ggml_backend_event_t prefetch_events[GGML_SCHED_MAX_BACKENDS]; // created on first use, NULL if the backend has no events
     bool                 prefetch_tried [GGML_SCHED_MAX_BACKENDS];
 
+    // Wave 3.5 (MP-3.1): per-backend 2-slot ping-pong events for large-batch MoE prefill overlap
+    ggml_backend_event_t prefill_pp_events[GGML_SCHED_MAX_BACKENDS][2];
+    bool                 prefill_pp_tried [GGML_SCHED_MAX_BACKENDS];
+
     // backends that take host inputs with set_tensor_async, see ggml_backend_dev_caps
     bool fast_async_host_input[GGML_SCHED_MAX_BACKENDS];
     struct ggml_tensor * prefetched[GGML_SCHED_MAX_SPLIT_INPUTS];
@@ -1334,6 +1341,81 @@ static bool ggml_backend_sched_is_host_weight(const struct ggml_tensor * t) {
     return buf != NULL &&
         ggml_backend_buffer_get_usage(buf) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS &&
         ggml_backend_buffer_is_host(buf);
+}
+
+static bool ggml_backend_sched_is_tw_nosync_input(const struct ggml_tensor * t) {
+    static const bool no_tw_nosync = getenv("BMOE_NO_TW_NOSYNC") != NULL;
+    return !no_tw_nosync && strncmp(t->name, "moe_slot_map_miss", 17) == 0;
+}
+
+static bool ggml_backend_sched_prefill_pingpong_enabled(void) {
+    static const bool no_prefill_pingpong = getenv("BMOE_NO_PREFILL_PINGPONG") != NULL;
+    return !no_prefill_pingpong;
+}
+
+// Returns the routing ids tensor if `split` is a large-batch MoE expert host-weight split
+// eligible for 2-slot ping-pong prefill staging, or NULL otherwise (decode <= 32 is untouched).
+static const struct ggml_tensor * ggml_backend_sched_prefill_moe_ids(
+        ggml_backend_sched_t sched,
+        const struct ggml_backend_sched_split * split,
+        bool require_single_input) {
+    if (sched->n_copies != 1 || sched->callback_copy == NULL) {
+        return NULL;
+    }
+    if (split->n_inputs == 0 || (require_single_input && split->n_inputs != 1)) {
+        return NULL;
+    }
+    ggml_backend_t backend = sched->backends[split->backend_id];
+    ggml_backend_dev_t dev = ggml_backend_get_device(backend);
+    if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+        return NULL;
+    }
+    struct ggml_backend_dev_props props;
+    ggml_backend_dev_get_props(dev, &props);
+    if (!props.caps.async || !props.caps.events) {
+        return NULL;
+    }
+    if (split->graph.n_nodes <= 0) {
+        return NULL;
+    }
+    const struct ggml_tensor * node0 = split->graph.nodes[0];
+    if (node0->op != GGML_OP_MUL_MAT_ID) {
+        return NULL;
+    }
+    const struct ggml_tensor * ids = node0->src[2];
+    if (ids == NULL || ids->ne[1] <= 32) {
+        return NULL;
+    }
+    for (int j = 0; j < split->n_inputs; j++) {
+        const struct ggml_backend_sched_split_input * inp = &split->inputs[j];
+        if (!inp->is_split_copy || !inp->requires_copy || inp->copy != node0->src[0]) {
+            continue;
+        }
+        if (ggml_backend_sched_is_host_weight(inp->tensor) &&
+            inp->tensor->ne[2] >= 16 &&
+            strstr(inp->tensor->name, "_exps") != NULL) {
+            return ids;
+        }
+    }
+    return NULL;
+}
+
+static bool ggml_backend_sched_is_prefill_pp_pair(
+        ggml_backend_sched_t sched,
+        const struct ggml_backend_sched_split * prev_split,
+        const struct ggml_backend_sched_split * cur_split) {
+    if (!ggml_backend_sched_prefill_pingpong_enabled()) {
+        return false;
+    }
+    if (prev_split->backend_id != cur_split->backend_id) {
+        return false;
+    }
+    const struct ggml_tensor * prev_ids = ggml_backend_sched_prefill_moe_ids(sched, prev_split, false);
+    if (prev_ids == NULL) {
+        return false;
+    }
+    const struct ggml_tensor * cur_ids = ggml_backend_sched_prefill_moe_ids(sched, cur_split, true);
+    return cur_ids != NULL && cur_ids == prev_ids;
 }
 
 static void ggml_backend_sched_graph_inputs_grow(ggml_backend_sched_t sched) {
@@ -1892,7 +1974,7 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
                             } else {
                                 ggml_format_name(tensor_copy, "%s#%s#%d", ggml_backend_name(backend), src->name, c);
                             }
-                            if (sched->n_copies > 1) {
+                            if (sched->n_copies > 1 || (is_split_host_copy && ggml_backend_sched_is_tw_nosync_input(src))) {
                                 ggml_set_input(tensor_copy);
                                 ggml_set_output(tensor_copy); // prevent ggml-alloc from overwriting the tensor
                             }
@@ -2018,6 +2100,17 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
         split->graph = ggml_graph_view(graph, split->i_start, split->i_end);
 
         ggml_backend_graph_optimize(sched->backends[split->backend_id], &split->graph, &opt_params);
+        split->prefill_pp_hoist_next = false;
+        split->prefill_pp_cont       = false;
+    }
+
+    if (ggml_backend_sched_prefill_pingpong_enabled() && sched->n_copies == 1 && sched->callback_copy != NULL) {
+        for (int i = 0; i + 1 < sched->n_splits; i++) {
+            if (ggml_backend_sched_is_prefill_pp_pair(sched, &sched->splits[i], &sched->splits[i + 1])) {
+                sched->splits[i].prefill_pp_hoist_next = true;
+                sched->splits[i + 1].prefill_pp_cont   = true;
+            }
+        }
     }
 
     const auto & alloc_deps = opt_state.alloc_deps;
@@ -2060,16 +2153,13 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
 
     int n_dep_nodes_added = 0;
 
-    for (int i = 0; i < sched->n_splits; i++) {
-        struct ggml_backend_sched_split * split = &sched->splits[i];
-
-        // add inputs to the graph copy so that they are allocated by ggml-alloc at the start of the split
-        for (int j = 0; j < split->n_inputs; j++) {
+    auto emit_split_inputs = [&](struct ggml_backend_sched_split * s) {
+        for (int j = 0; j < s->n_inputs; j++) {
             assert(graph_copy->size > (graph_copy->n_nodes + 1));
 
-            struct ggml_tensor * input = split->inputs[j].tensor;
+            struct ggml_tensor * input = s->inputs[j].tensor;
             const size_t input_id = hash_id(input);
-            struct ggml_tensor * input_cpy = ggml_backend_sched_split_input_copy(sched, split, j);
+            struct ggml_tensor * input_cpy = ggml_backend_sched_split_input_copy(sched, s, j);
 
             // add a dependency to the input source so that it is not freed before the copy is done
             struct ggml_tensor * input_dep = ggml_view_tensor(sched->ctx, input);
@@ -2078,8 +2168,23 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
             graph_copy->nodes[graph_copy->n_nodes++] = input_dep;
 
             // add a dependency to the input copy so that it is allocated at the start of the split
-            sched->node_backend_ids[graph_copy->n_nodes] = split->backend_id;
+            sched->node_backend_ids[graph_copy->n_nodes] = s->backend_id;
             graph_copy->nodes[graph_copy->n_nodes++] = input_cpy;
+        }
+    };
+
+    for (int i = 0; i < sched->n_splits; i++) {
+        struct ggml_backend_sched_split * split = &sched->splits[i];
+
+        // add inputs to the graph copy so that they are allocated by ggml-alloc at the start of the split;
+        // for a prefill ping-pong pair (e.g. up->gate, gate->down), hoist split[i+1]'s expert copy to the
+        // start of split[i] so ggml_gallocr guarantees split[i+1]'s staging buffer is 100% disjoint from
+        // every tensor read or written by split[i], while reusing split[i-1]'s freed slot!
+        if (!split->prefill_pp_cont) {
+            emit_split_inputs(split);
+        }
+        if (split->prefill_pp_hoist_next) {
+            emit_split_inputs(&sched->splits[i + 1]);
         }
 
         for (int j = split->i_start; j < split->i_end; j++) {
@@ -2259,7 +2364,7 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
 }
 
 // returns true if the copy is reading asynchronously from host memory, to safely write to the memory a synchronization on the split backend is then needed
-static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggml_backend_sched_split * split, int input_id) {
+static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggml_backend_sched_split * split, int input_id, bool pp_skip_presync = false) {
     const int split_backend_id = split->backend_id;
     ggml_backend_t split_backend = sched->backends[split_backend_id];
     struct ggml_tensor * input = split->inputs[input_id].tensor;
@@ -2297,10 +2402,18 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
     }
 
     // wait for the split backend to finish using the input before overwriting it
-    if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
-        ggml_backend_event_wait(split_backend, sched->events[split_backend_id][sched->cur_copy]);
-    } else {
-        ggml_backend_synchronize(split_backend);
+    // Two-Wave Split B (moe_slot_map_miss) and prefill ping-pong continuations write into a disjoint copy
+    // (with prior-slot completion guaranteed by event sync), so skipping the full pre-sync eliminates the CPU/GPU bubble.
+    const bool skip_presync = pp_skip_presync || (sched->n_copies == 1 &&
+        sched->callback_copy != NULL &&
+        ggml_backend_sched_is_host_weight(input) &&
+        ggml_backend_sched_is_tw_nosync_input(input));
+    if (!skip_presync) {
+        if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
+            ggml_backend_event_wait(split_backend, sched->events[split_backend_id][sched->cur_copy]);
+        } else {
+            ggml_backend_synchronize(split_backend);
+        }
     }
 
     if (sched->callback_copy != NULL && ggml_backend_sched_is_host_weight(input) &&
@@ -2389,10 +2502,23 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
 
     int prev_backend_id = -1;
 
+    // Wave 3.5 (MP-3.1): 2-slot ping-pong event tracking for large-batch MoE prefill overlap
+    int                  pp_backend_id = -1;
+    ggml_backend_event_t pp_prev_ev    = NULL; // completion event of split k-2 (whose slot split k may reuse)
+    ggml_backend_event_t pp_last_ev    = NULL; // completion event of split k-1 (disjoint, currently executing on GPU)
+    int                  pp_next_slot  = 0;
+
     for (int split_id = 0; split_id < sched->n_splits; split_id++) {
         struct ggml_backend_sched_split * split = &splits[split_id];
         int split_backend_id = split->backend_id;
         ggml_backend_t split_backend = sched->backends[split_backend_id];
+
+        if (split_backend_id != pp_backend_id) {
+            pp_backend_id = -1;
+            pp_prev_ev    = NULL;
+            pp_last_ev    = NULL;
+            pp_next_slot  = 0;
+        }
 
         // ensure the previous split's async work has completed before we start
         // this split, the allocator may have reused buffer regions across splits
@@ -2420,10 +2546,25 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         // after the copies above, which may read host memory reused by the copies of the next split
         // before the weights, whose copy callback may queue large uploads
         ggml_backend_sched_prefetch_inputs(sched, split_id);
+
+        bool pp_can_skip_presync = false;
+        if (split->prefill_pp_cont && !sched->callback_eval && split_backend_id == pp_backend_id) {
+            // Wait ONLY for the split 2 steps ago (whose staging slot this split may reuse),
+            // leaving split-1 (disjoint) executing on the GPU while this split fills its staging copy.
+            if (pp_prev_ev != NULL) {
+                ggml_backend_event_synchronize(pp_prev_ev);
+                pp_prev_ev = NULL;
+            }
+            pp_can_skip_presync = true;
+        } else {
+            pp_prev_ev = NULL;
+            pp_last_ev = NULL;
+        }
+
         for (int input_id = 0; input_id < split->n_inputs; input_id++) {
             struct ggml_tensor * input = split->inputs[input_id].tensor;
             if (ggml_backend_sched_is_host_weight(input) && ggml_backend_sched_split_input_requires_copy(sched, &split->inputs[input_id])) {
-                ggml_backend_sched_copy_input(sched, split, input_id);
+                ggml_backend_sched_copy_input(sched, split, input_id, pp_can_skip_presync);
             }
         }
 
@@ -2469,6 +2610,46 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         // record the event of this split
         if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
             ggml_backend_event_record(sched->events[split_backend_id][sched->cur_copy], split_backend);
+        }
+
+        // Wave 3.5 (MP-3.1): advance 2-slot prefill ping-pong window; only record a timeline event
+        // when split+2 will also continue the chain and may reuse this split's staging slot.
+        if (split->prefill_pp_hoist_next && !sched->callback_eval) {
+            const bool need_ev = (split_id + 1 < sched->n_splits) && splits[split_id + 1].prefill_pp_hoist_next;
+            if (need_ev) {
+                if (!sched->prefill_pp_tried[split_backend_id]) {
+                    sched->prefill_pp_tried[split_backend_id] = true;
+                    sched->prefill_pp_events[split_backend_id][0] = ggml_backend_event_new(split_backend->device);
+                    sched->prefill_pp_events[split_backend_id][1] = ggml_backend_event_new(split_backend->device);
+                    if (sched->prefill_pp_events[split_backend_id][0] == NULL || sched->prefill_pp_events[split_backend_id][1] == NULL) {
+                        ggml_backend_event_free(sched->prefill_pp_events[split_backend_id][0]);
+                        ggml_backend_event_free(sched->prefill_pp_events[split_backend_id][1]);
+                        sched->prefill_pp_events[split_backend_id][0] = NULL;
+                        sched->prefill_pp_events[split_backend_id][1] = NULL;
+                    }
+                }
+                ggml_backend_event_t ev = sched->prefill_pp_events[split_backend_id][pp_next_slot];
+                if (ev != NULL) {
+                    pp_next_slot ^= 1;
+                    ggml_backend_event_record(ev, split_backend);
+                    pp_prev_ev    = pp_last_ev;
+                    pp_last_ev    = ev;
+                    pp_backend_id = split_backend_id;
+                } else {
+                    pp_backend_id = -1;
+                    pp_prev_ev    = NULL;
+                    pp_last_ev    = NULL;
+                }
+            } else {
+                pp_prev_ev    = pp_last_ev;
+                pp_last_ev    = NULL;
+                pp_backend_id = split_backend_id;
+            }
+        } else {
+            pp_backend_id = -1;
+            pp_prev_ev    = NULL;
+            pp_last_ev    = NULL;
+            pp_next_slot  = 0;
         }
 
         prev_backend_id = split_backend_id;
@@ -2613,6 +2794,8 @@ void ggml_backend_sched_free(ggml_backend_sched_t sched) {
             ggml_backend_event_free(sched->events[b][c]);
         }
         ggml_backend_event_free(sched->prefetch_events[b]);
+        ggml_backend_event_free(sched->prefill_pp_events[b][0]);
+        ggml_backend_event_free(sched->prefill_pp_events[b][1]);
     }
     ggml_gallocr_free(sched->galloc);
     ggml_free(sched->ctx);

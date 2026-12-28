@@ -1,0 +1,377 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+
+#if USE_SUBGROUP_ADD || USE_SUBGROUP_ADD_NO_SHMEM
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#endif
+
+#ifdef USE_SUBGROUP_ADD_NO_SHMEM
+#define IQ4NL_USE_CONST_LUT
+#endif
+
+#include "types.glsl"
+
+layout (binding = 0) readonly buffer AGate { A_TYPE data_ag[]; };
+layout (binding = 0) readonly buffer AGatePacked32 { A_TYPE_PACKED32 data_ag_packed32[]; };
+
+layout (binding = 1) readonly buffer AUp { A_TYPE data_au[]; };
+layout (binding = 1) readonly buffer AUpPacked32 { A_TYPE_PACKED32 data_au_packed32[]; };
+
+layout (binding = 2) readonly buffer BV4 { B_TYPEV4 data_b_v4[]; };
+layout (binding = 3) writeonly buffer D { D_TYPE data_d[]; };
+layout (binding = 4) readonly buffer IDS { int data_ids[]; };
+
+layout (push_constant) uniform parameter
+{
+    uint ncols;
+    uint stride_a;
+    uint stride_b;
+    uint stride_d;
+
+    uint batch_stride_a;
+    uint batch_stride_b;
+    uint batch_stride_d;
+
+    uint fusion_flags;
+
+    uint nei0;
+    uint ne11;
+    uint expert_i1;
+    uint ids_row_offset;
+} p;
+
+layout (constant_id = 0) const uint BLOCK_SIZE = 32;
+layout (constant_id = 1) const uint NUM_ROWS = 2;
+layout (constant_id = 2) const uint NUM_COLS = 4;
+
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+
+const uint NUM_RESULTS = NUM_COLS * NUM_ROWS;
+
+bool result_in_range(const uint e) {
+    return NUM_RESULTS % BLOCK_SIZE == 0 || e < NUM_RESULTS;
+}
+
+uint g_col_count;
+uint g_b_offs[4];
+uint g_d_offs[4];
+
+FLOAT_TYPE temp_g[NUM_COLS][NUM_ROWS];
+FLOAT_TYPE temp_u[NUM_COLS][NUM_ROWS];
+
+#ifndef USE_SUBGROUP_ADD_NO_SHMEM
+shared FLOAT_TYPE tmpsh_g[NUM_COLS][NUM_ROWS][BLOCK_SIZE];
+shared FLOAT_TYPE tmpsh_u[NUM_COLS][NUM_ROWS][BLOCK_SIZE];
+#endif
+
+bool get_grouped_offsets(const uint tile_idx, const uint base, out uint a_offset) {
+    const uint raw_exp = uint(data_ids[base + 2 + 2 * tile_idx]);
+    if (raw_exp == 0xffffffffu) {
+        return false;
+    }
+    g_col_count = uint(data_ids[base + 2 + 2 * tile_idx + 1]);
+    if (g_col_count == 0) {
+        return false;
+    }
+
+    [[unroll]] for (uint j = 0; j < 4; ++j) {
+        const uint jj = min(j, g_col_count - 1);
+        const uint packed = uint(data_ids[p.ids_row_offset + 4 * tile_idx + jj]);
+        const uint tok = packed >> 16;
+        const uint slot = packed & 0xffffu;
+        g_b_offs[j] = (slot % p.ne11) * p.stride_b + tok * p.batch_stride_b;
+        g_d_offs[j] = slot * p.stride_d + tok * p.batch_stride_d;
+    }
+
+    a_offset = raw_exp * (p.batch_stride_a / QUANT_K);
+    return true;
+}
+
+void calc_superblock(const uint a_offset, const uint ib32, const uint i, const uint num_blocks_per_row, const uint first_row, const uint num_rows) {
+    const uint y_idx = i * QUANT_K + 32 * ib32;
+
+    uint ibi = a_offset + first_row * num_blocks_per_row + i;
+    [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+        const float dg = float(data_ag[ibi].d);
+        const uint slg = (data_ag[ibi].scales_l[ib32/2] >> (4 * (ib32 & 1))) & 0xF;
+        const uint shg = (data_ag[ibi].scales_h >> (2 * ib32)) & 3;
+        const float dscale_g = dg * float(int(slg | (shg << 4)) - 32);
+
+        const float du = float(data_au[ibi].d);
+        const uint slu = (data_au[ibi].scales_l[ib32/2] >> (4 * (ib32 & 1))) & 0xF;
+        const uint shu = (data_au[ibi].scales_h >> (2 * ib32)) & 3;
+        const float dscale_u = du * float(int(slu | (shu << 4)) - 32);
+
+        FLOAT_TYPE sum_g[NUM_COLS];
+        FLOAT_TYPE sum_u[NUM_COLS];
+        [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+            sum_g[j] = FLOAT_TYPE(0);
+            sum_u[j] = FLOAT_TYPE(0);
+        }
+
+        [[unroll]] for (uint l = 0; l < 4; ++l) {
+            const uint wg = data_ag_packed32[ibi].qs[4 * ib32 + l];
+            const u8vec4 qg0 = unpack8(wg & 0x0F0F0F0F);
+            const u8vec4 qg1 = unpack8((wg >> 4) & 0x0F0F0F0F);
+
+            const FLOAT_TYPE vg0 = IQ4NL_LOOKUP(qg0.x);
+            const FLOAT_TYPE vg1 = IQ4NL_LOOKUP(qg0.y);
+            const FLOAT_TYPE vg2 = IQ4NL_LOOKUP(qg0.z);
+            const FLOAT_TYPE vg3 = IQ4NL_LOOKUP(qg0.w);
+            const FLOAT_TYPE vg4 = IQ4NL_LOOKUP(qg1.x);
+            const FLOAT_TYPE vg5 = IQ4NL_LOOKUP(qg1.y);
+            const FLOAT_TYPE vg6 = IQ4NL_LOOKUP(qg1.z);
+            const FLOAT_TYPE vg7 = IQ4NL_LOOKUP(qg1.w);
+
+            const uint wu = data_au_packed32[ibi].qs[4 * ib32 + l];
+            const u8vec4 qu0 = unpack8(wu & 0x0F0F0F0F);
+            const u8vec4 qu1 = unpack8((wu >> 4) & 0x0F0F0F0F);
+
+            const FLOAT_TYPE vu0 = IQ4NL_LOOKUP(qu0.x);
+            const FLOAT_TYPE vu1 = IQ4NL_LOOKUP(qu0.y);
+            const FLOAT_TYPE vu2 = IQ4NL_LOOKUP(qu0.z);
+            const FLOAT_TYPE vu3 = IQ4NL_LOOKUP(qu0.w);
+            const FLOAT_TYPE vu4 = IQ4NL_LOOKUP(qu1.x);
+            const FLOAT_TYPE vu5 = IQ4NL_LOOKUP(qu1.y);
+            const FLOAT_TYPE vu6 = IQ4NL_LOOKUP(qu1.z);
+            const FLOAT_TYPE vu7 = IQ4NL_LOOKUP(qu1.w);
+
+            [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+                if (j < g_col_count) {
+                    const vec4 b0 = vec4(data_b_v4[(g_b_offs[j] + y_idx) / 4 + l]);
+                    const vec4 b1 = vec4(data_b_v4[(g_b_offs[j] + y_idx) / 4 + 4 + l]);
+
+                    sum_g[j] = fma(FLOAT_TYPE(b0.x), vg0,
+                              fma(FLOAT_TYPE(b0.y), vg1,
+                              fma(FLOAT_TYPE(b0.z), vg2,
+                              fma(FLOAT_TYPE(b0.w), vg3,
+                              fma(FLOAT_TYPE(b1.x), vg4,
+                              fma(FLOAT_TYPE(b1.y), vg5,
+                              fma(FLOAT_TYPE(b1.z), vg6,
+                              fma(FLOAT_TYPE(b1.w), vg7,
+                              sum_g[j]))))))));
+
+                    sum_u[j] = fma(FLOAT_TYPE(b0.x), vu0,
+                              fma(FLOAT_TYPE(b0.y), vu1,
+                              fma(FLOAT_TYPE(b0.z), vu2,
+                              fma(FLOAT_TYPE(b0.w), vu3,
+                              fma(FLOAT_TYPE(b1.x), vu4,
+                              fma(FLOAT_TYPE(b1.y), vu5,
+                              fma(FLOAT_TYPE(b1.z), vu6,
+                              fma(FLOAT_TYPE(b1.w), vu7,
+                              sum_u[j]))))))));
+                }
+            }
+        }
+
+        [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+            if (j < g_col_count) {
+                temp_g[j][n] = fma(dscale_g, sum_g[j], temp_g[j][n]);
+                temp_u[j][n] = fma(dscale_u, sum_u[j], temp_u[j][n]);
+            }
+        }
+
+        ibi += num_blocks_per_row;
+    }
+}
+
+void reduce_and_store_swiglu(const uint32_t first_row, const uint32_t num_rows, const uint32_t tid) {
+#ifdef USE_SUBGROUP_ADD_NO_SHMEM
+    [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+        if (j < g_col_count) {
+            [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+                temp_g[j][n] = subgroupAdd(temp_g[j][n]);
+                temp_u[j][n] = subgroupAdd(temp_u[j][n]);
+            }
+        }
+    }
+
+    [[unroll]] for (uint e0 = 0; e0 < NUM_RESULTS; e0 += BLOCK_SIZE) {
+        const uint e = e0 + tid;
+        const uint j = e / NUM_ROWS;
+        const uint n = e % NUM_ROWS;
+        if (result_in_range(e) && j < g_col_count && n < num_rows) {
+            FLOAT_TYPE vg = FLOAT_TYPE(0);
+            FLOAT_TYPE vu = FLOAT_TYPE(0);
+            uint d_off = 0;
+            [[unroll]] for (uint jj = 0; jj < NUM_COLS; ++jj) {
+                [[unroll]] for (uint nn = 0; nn < NUM_ROWS; ++nn) {
+                    if (jj * NUM_ROWS + nn == e) {
+                        vg = temp_g[jj][nn];
+                        vu = temp_u[jj][nn];
+                        d_off = g_d_offs[jj];
+                    }
+                }
+            }
+            const float g = float(vg);
+            const float u = float(vu);
+            data_d[d_off + first_row + n] = D_TYPE((g / (1.0f + exp(-g))) * u);
+        }
+    }
+#elif defined(USE_SUBGROUP_ADD)
+    [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+        if (j < g_col_count) {
+            [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+                temp_g[j][n] = subgroupAdd(temp_g[j][n]);
+                temp_u[j][n] = subgroupAdd(temp_u[j][n]);
+            }
+        }
+    }
+
+    if (gl_NumSubgroups == 1) {
+        [[unroll]] for (uint e0 = 0; e0 < NUM_RESULTS; e0 += BLOCK_SIZE) {
+            const uint e = e0 + tid;
+            const uint j = e / NUM_ROWS;
+            const uint n = e % NUM_ROWS;
+            if (result_in_range(e) && j < g_col_count && n < num_rows) {
+                FLOAT_TYPE vg = FLOAT_TYPE(0);
+                FLOAT_TYPE vu = FLOAT_TYPE(0);
+                uint d_off = 0;
+                [[unroll]] for (uint jj = 0; jj < NUM_COLS; ++jj) {
+                    [[unroll]] for (uint nn = 0; nn < NUM_ROWS; ++nn) {
+                        if (jj * NUM_ROWS + nn == e) {
+                            vg = temp_g[jj][nn];
+                            vu = temp_u[jj][nn];
+                            d_off = g_d_offs[jj];
+                        }
+                    }
+                }
+                const float g = float(vg);
+                const float u = float(vu);
+                data_d[d_off + first_row + n] = D_TYPE((g / (1.0f + exp(-g))) * u);
+            }
+        }
+    } else {
+        if (gl_SubgroupInvocationID == 0) {
+            [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+                if (j < g_col_count) {
+                    [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+                        tmpsh_g[j][n][gl_SubgroupID] = temp_g[j][n];
+                        tmpsh_u[j][n][gl_SubgroupID] = temp_u[j][n];
+                    }
+                }
+            }
+        }
+        barrier();
+        [[unroll]] for (uint e0 = 0; e0 < NUM_RESULTS; e0 += BLOCK_SIZE) {
+            const uint e = e0 + tid;
+            const uint j = e / NUM_ROWS;
+            const uint n = e % NUM_ROWS;
+            if (result_in_range(e) && j < g_col_count && n < num_rows) {
+                FLOAT_TYPE vg = FLOAT_TYPE(0);
+                FLOAT_TYPE vu = FLOAT_TYPE(0);
+                [[unroll]] for (uint s = 0; s < gl_NumSubgroups; ++s) {
+                    vg += tmpsh_g[j][n][s];
+                    vu += tmpsh_u[j][n][s];
+                }
+                uint d_off = 0;
+                [[unroll]] for (uint jj = 0; jj < NUM_COLS; ++jj) {
+                    if (jj == j) {
+                        d_off = g_d_offs[jj];
+                    }
+                }
+                const float g = float(vg);
+                const float u = float(vu);
+                data_d[d_off + first_row + n] = D_TYPE((g / (1.0f + exp(-g))) * u);
+            }
+        }
+    }
+#else
+    [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+        if (j < g_col_count) {
+            [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+                tmpsh_g[j][n][tid] = temp_g[j][n];
+                tmpsh_u[j][n][tid] = temp_u[j][n];
+            }
+        }
+    }
+    barrier();
+    [[unroll]] for (uint s = BLOCK_SIZE/2; s > 0; s >>= 1) {
+        if (tid < s) {
+            [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+                if (j < g_col_count) {
+                    [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+                        tmpsh_g[j][n][tid] += tmpsh_g[j][n][tid + s];
+                        tmpsh_u[j][n][tid] += tmpsh_u[j][n][tid + s];
+                    }
+                }
+            }
+        }
+        barrier();
+    }
+    [[unroll]] for (uint e0 = 0; e0 < NUM_RESULTS; e0 += BLOCK_SIZE) {
+        const uint e = e0 + tid;
+        const uint j = e / NUM_ROWS;
+        const uint n = e % NUM_ROWS;
+        if (result_in_range(e) && j < g_col_count && n < num_rows) {
+            uint d_off = 0;
+            [[unroll]] for (uint jj = 0; jj < NUM_COLS; ++jj) {
+                if (jj == j) {
+                    d_off = g_d_offs[jj];
+                }
+            }
+            const float g = float(tmpsh_g[j][n][0]);
+            const float u = float(tmpsh_u[j][n][0]);
+            data_d[d_off + first_row + n] = D_TYPE((g / (1.0f + exp(-g))) * u);
+        }
+    }
+#endif
+}
+
+void compute_outputs(const uint tile_idx, const uint base, const uint32_t first_row, const uint32_t num_rows) {
+    uint a_offset;
+    if (!get_grouped_offsets(tile_idx, base, a_offset)) {
+        return;
+    }
+
+    const uint num_blocks_per_row = p.ncols / QUANT_K;
+
+    // 8 threads are used to process each block
+    const uint blocks_per_wg = gl_WorkGroupSize.x / 8;
+    const uint tid = gl_LocalInvocationID.x;
+    const uint itid = tid % 8;  // 0...7
+    const uint ix = tid / 8;
+
+    [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+        [[unroll]] for (uint i = 0; i < NUM_ROWS; ++i) {
+            temp_g[j][i] = FLOAT_TYPE(0);
+            temp_u[j][i] = FLOAT_TYPE(0);
+        }
+    }
+
+    [[unroll]] for (uint i = ix; i < num_blocks_per_row; i += blocks_per_wg) {
+        calc_superblock(a_offset, itid, i, num_blocks_per_row, first_row, num_rows);
+    }
+
+    reduce_and_store_swiglu(first_row, num_rows, tid);
+}
+
+void main() {
+    const uint tile_idx = gl_WorkGroupID.y;
+    const uint base = p.expert_i1;
+    const uint active_tiles = uint(data_ids[base + 0]);
+    if (tile_idx >= active_tiles) {
+        return;
+    }
+
+    const uint first_row = NUM_ROWS * (gl_WorkGroupID.x + gl_NumWorkGroups.x * gl_WorkGroupID.z);
+    if (first_row >= p.stride_d) {
+        return;
+    }
+
+#ifndef IQ4NL_USE_CONST_LUT
+    init_iq_shmem(gl_WorkGroupSize);
+#endif
+
+    // do NUM_ROWS at a time, unless there aren't enough remaining rows
+    if (first_row + NUM_ROWS <= p.stride_d) {
+        compute_outputs(tile_idx, base, first_row, NUM_ROWS);
+    } else {
+        compute_outputs(tile_idx, base, first_row, p.stride_d - first_row);
+    }
+}

@@ -35,6 +35,18 @@ struct llama_moe_cache_lookup {
     // [n_expert_used, n_tokens] misses of a lookup within the graph that the cache computes from the host experts while the graph runs,
     // -1 for the other experts, or nullptr
     ggml_tensor * host_ids = nullptr;
+
+    // host-managed two-wave GPU MoE (BMOE_TWO_WAVE=1):
+    // Split A computes cached hits (slots) while async NVMe fills read misses; Split B waits for the NVMe tail
+    // and computes misses via per-layer slot_map_miss using ids_1d (contiguous 1D view of selected_experts).
+    bool          two_wave = false;
+    ggml_tensor * ids_1d   = nullptr;
+
+    // CPU-built grouped tile table (P17-v2, default ON when eligible; disable with BMOE_NO_CPU_GROUPED_MOE=1):
+    // slots is "bmoe_tiles_gu-*" (for gate/up) and slots_down is "bmoe_tiles_dn-*" (for down),
+    // both zero-copy [n_expert_used, n_tokens] views over 1D raw_tiles [2 + 6*max_pairs].
+    bool          cpu_grouped = false;
+    ggml_tensor * slots_down  = nullptr;
 };
 
 // builds the experts selected by mm_ids up to the down projection, from the MoE cache if cached: [n_embd, n_expert_used, n_tokens]
@@ -96,6 +108,15 @@ public:
     //    returns no slots if the layer does not read its experts from the cache for this ubatch
     llama_moe_cache_lookup build_lookup(const llm_graph_context & g, const llama_moe_cache_layer & layer, ggml_tensor * selected_experts, ggml_tensor * cur = nullptr) const;
 
+    // returns the next cached layer index > il that build_lookup(il) can predict (read-ahead active on the same direct group), or -1 if none
+    int32_t predict_next_layer(int il) const;
+    // true if build_lookup on layer il can predict the next cached layer's experts (read-ahead active on the same direct group)
+    bool can_predict_next(int32_t il) const;
+    // override the hidden-state tensor fed into the next layer's router during build_lookup(il); consumed and reset by build_lookup
+    void set_pred_input(int32_t il, ggml_tensor * pred_cur) const;
+    // register an optional per-layer tensor to expand inside Two-Wave Split A (after Wave-1 routed experts, before Split B slots_miss); consumed and reset by build_experts
+    void set_wave1_extra(int il, ggml_tensor * t) const;
+
     // 2. the experts of a layer with slots, from the cache and from the host experts: [n_embd, n_expert_used, n_tokens]
     // calls build synchronously; does not retain user_data
     ggml_tensor * build_experts(const llm_graph_context & g, const llama_moe_cache_lookup & lookup,
@@ -123,6 +144,17 @@ public:
     bool can_fill_experts(ggml_backend_t backend, const ggml_tensor * w, const ggml_tensor * dst) const;
 
     void fill_experts(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst, const std::vector<int32_t> & experts);
+    // Wave 3.5 (MP-3.1): unified UMA host-mapped prefill fill for large batches: copies cached experts directly
+    // via CPU memcpy from host-mapped cache banks (no Vulkan vkCmdCopyBuffer) in parallel with coalesced O_DIRECT
+    // NVMe preads for misses, without calling ggml_backend_synchronize (caller/scheduler guarantees dst is idle).
+    // Returns false if direct host-bank copy does not apply (nothing written; caller falls back to legacy path).
+    bool fill_prefill_experts(
+            ggml_backend_t            backend,
+            const ggml_tensor       * w,
+            ggml_tensor             * dst,
+            const std::vector<bool> & used,
+            size_t                  & n_cache_copies_out,
+            bool                      pad_zero);
     // the host address of t's data where the host writes it in place (a host buffer, or a buffer of a cache device whose
     // backend exports "ggml_backend_buffer_get_host_base"), nullptr if it has none
     void * host_ptr(const ggml_tensor * t) const;
@@ -130,6 +162,7 @@ public:
     // fill the misses with fn instead of uploading them from w->data: in place where the host addresses the cache
     // memory, else into host staging that is uploaded (staged), its start aligned to dst_align; false if there is no cache
     bool set_fill(llama_moe_cache_fill_fn fn, void * user_data, size_t dst_align);
+    bool set_fill_cancel(llama_moe_cache_fill_cancel_fn fn);
     // a fill function is set and at least one cache device is filled through staging, not in place
     bool fills_staged() const;
 

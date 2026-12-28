@@ -570,6 +570,27 @@ public:
     const llama_kv_cache_msa_context * mctx_msa;
 };
 
+class llm_graph_input_tree_spec : public llm_graph_input_i {
+public:
+    llm_graph_input_tree_spec(int32_t tree_n, const int32_t * parents) : tree_n(tree_n) {
+        for (int32_t i = 0; i < 16; ++i) {
+            tree_parents[i] = (i < tree_n && parents) ? parents[i] : -1;
+        }
+    }
+    ~llm_graph_input_tree_spec() = default;
+
+    void set_input(const llama_ubatch * ubatch) override;
+    bool can_reuse(const llm_graph_params & params) override;
+
+    void apply_ssm_conv(ggml_tensor * conv) const;
+    void apply_gdn(ggml_tensor * gdn) const;
+
+    int32_t tree_n = 0;
+    int32_t tree_parents[16] = { -1 };
+    std::vector<ggml_tensor *> ssm_conv_nodes;
+    std::vector<ggml_tensor *> gdn_nodes;
+};
+
 class llm_graph_input_attn_kv_iswa : public llm_graph_input_i {
 public:
     llm_graph_input_attn_kv_iswa(
@@ -910,6 +931,10 @@ struct llm_graph_params {
     ggml_tensor * h_nextn_src   = nullptr; // ctx_state_src's h_nextn device buffer (read)
     const llama_weight_scales * w_scales = nullptr;
 
+    // Tree speculation topology for qwen35 (0 = linear, 2..16 = tree verify)
+    int32_t tree_n = 0;
+    int32_t tree_parents[16] = { -1 };
+
     std::map<llama_seq_id, llama_sampler *> samplers;
 
     static bool samplers_equal(
@@ -997,6 +1022,13 @@ struct llm_graph_params {
             return false;
         }
 
+        if ((tree_n >= 2) != (other.tree_n >= 2)) {
+            return false;
+        }
+        if (tree_n >= 2 && tree_n != other.tree_n) {
+            return false;
+        }
+
         return
             cparams.embeddings              == other.cparams.embeddings              &&
             cparams.embeddings_nextn        == other.cparams.embeddings_nextn        &&
@@ -1026,9 +1058,11 @@ public:
 
     virtual ~llm_graph_result() = default;
 
-    ggml_tensor * get_inp_tokens()  const { return t_inp_tokens; }
-    ggml_tensor * get_logits()      const { return t_logits; }
-    ggml_tensor * get_embd()        const { return t_embd; }
+    ggml_tensor * get_inp_tokens()       const { return t_inp_tokens; }
+    ggml_tensor * get_logits()           const { return t_logits; }
+    ggml_tensor * get_draft_topk_ids()   const { return t_draft_topk_ids; }
+    ggml_tensor * get_draft_topk_probs() const { return t_draft_topk_probs; }
+    ggml_tensor * get_embd()             const { return t_embd; }
     ggml_tensor * get_embd_pooled() const { return t_embd_pooled; }
     ggml_tensor * get_embd_span()   const { return t_embd_span; }
     ggml_tensor * get_h_nextn()     const { return t_h_nextn; }
@@ -1067,9 +1101,11 @@ public:
     void set_params(const llm_graph_params & params);
 
     // important graph nodes
-    ggml_tensor * t_inp_tokens  = nullptr;
-    ggml_tensor * t_inp_embd    = nullptr; // [n_embd_inp, n_tokens]
-    ggml_tensor * t_logits      = nullptr;
+    ggml_tensor * t_inp_tokens       = nullptr;
+    ggml_tensor * t_inp_embd         = nullptr; // [n_embd_inp, n_tokens]
+    ggml_tensor * t_logits           = nullptr;
+    ggml_tensor * t_draft_topk_ids   = nullptr; // I32 [K, n_outputs] draft vocab indices
+    ggml_tensor * t_draft_topk_probs = nullptr; // F32 [K, n_outputs] softmax probs
     ggml_tensor * t_embd        = nullptr;
     ggml_tensor * t_embd_pooled = nullptr;
     ggml_tensor * t_embd_span   = nullptr; // [n_embd_out or 1, n_pooled], one row per span
@@ -1188,6 +1224,13 @@ struct llm_graph_context {
     ggml_tensor * h_nextn_dev;
     ggml_tensor * h_nextn_src;
     const llama_weight_scales * w_scales;
+
+    int32_t tree_n = 0;
+    int32_t tree_parents[16] = { -1 };
+    mutable llm_graph_input_tree_spec * inp_tree_spec = nullptr;
+
+    void register_tree_ssm_conv(ggml_tensor * conv) const;
+    void register_tree_gdn(ggml_tensor * gdn) const;
 
     std::map<llama_seq_id, llama_sampler *> samplers;
 
