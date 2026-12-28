@@ -3,10 +3,17 @@
 #include "llama-ext.h"
 #include "llama-io.h"
 
+#include <cstdint>
+#include <cstring>
 #include <set>
 #include <stdexcept>
 #include <string>
 #include <vector>
+
+#ifdef __linux__
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 llama_memory_status llama_memory_status_combine(llama_memory_status s0, llama_memory_status s1) {
     bool has_update = false;
@@ -86,11 +93,45 @@ ggml_backend_buffer_ptr llama_memory_bufs::alloc_buf(ggml_context * ctx, ggml_ba
     return buf;
 }
 
+void llama_memory_buffer_clear_zero(ggml_backend_buffer_t buf) {
+    if (!buf) {
+        return;
+    }
+
+#ifdef __linux__
+    const size_t size = ggml_backend_buffer_get_size(buf);
+    void * base = ggml_backend_buffer_get_base(buf);
+    if (base != nullptr && size >= (16u << 20) &&
+            ggml_backend_buffer_get_type(buf) == ggml_backend_cpu_buffer_type()) {
+        const long page_sz_l = sysconf(_SC_PAGESIZE);
+        if (page_sz_l > 0) {
+            const size_t page_sz = (size_t) page_sz_l;
+            const uintptr_t start = (uintptr_t) base;
+            const uintptr_t end   = start + size;
+            const uintptr_t aligned_start = (start + page_sz - 1) & ~(uintptr_t)(page_sz - 1);
+            const uintptr_t aligned_end   = end & ~(uintptr_t)(page_sz - 1);
+            if (aligned_end > aligned_start &&
+                    madvise((void *) aligned_start, aligned_end - aligned_start, MADV_DONTNEED) == 0) {
+                if (aligned_start > start) {
+                    std::memset((void *) start, 0, aligned_start - start);
+                }
+                if (end > aligned_end) {
+                    std::memset((void *) aligned_end, 0, end - aligned_end);
+                }
+                return;
+            }
+        }
+    }
+#endif
+
+    ggml_backend_buffer_clear(buf, 0);
+}
+
 ggml_backend_buffer_t llama_memory_bufs::emplace(ggml_context_ptr ctx, ggml_backend_buffer_type_t buft, const char * name) {
     ggml_backend_buffer_ptr buf = alloc_buf(ctx.get(), buft, no_alloc, name);
 
     // initialize the buffer to avoid NaNs in the padding
-    ggml_backend_buffer_clear(buf.get(), 0);
+    llama_memory_buffer_clear_zero(buf.get());
 
     bufs.emplace_back(std::move(ctx), std::move(buf));
 

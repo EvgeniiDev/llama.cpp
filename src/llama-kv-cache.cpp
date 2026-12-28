@@ -99,6 +99,22 @@ llama_kv_cache::llama_kv_cache(
         }
     }
 
+    // Keep large attention KV caches in demand-paged CPU RAM while GDN recurrent states
+    // and all weights stay on GPU — enables 128K context on 16 GiB UMA devices without
+    // exhausting DRM GEM wired memory. BMOE_KV_CPU=1 forces on, =0 disables auto (>= 64K).
+    if (offload && !other) {
+        const char * env_kv_cpu = std::getenv("BMOE_KV_CPU");
+        const bool force_on  = env_kv_cpu && env_kv_cpu[0] &&
+            (std::strcmp(env_kv_cpu, "1") == 0 || std::strcmp(env_kv_cpu, "true") == 0 || std::strcmp(env_kv_cpu, "on") == 0);
+        const bool force_off = env_kv_cpu && env_kv_cpu[0] &&
+            (std::strcmp(env_kv_cpu, "0") == 0 || std::strcmp(env_kv_cpu, "false") == 0 || std::strcmp(env_kv_cpu, "off") == 0);
+        if (force_on || (!force_off && kv_size >= 65536u)) {
+            LLAMA_LOG_INFO("%s: placing KV cache (kv_size=%u) in demand-paged CPU RAM (BMOE_KV_CPU=%s)\n",
+                    __func__, kv_size, force_on ? "1" : "auto");
+            offload = false;
+        }
+    }
+
     const uint32_t n_layer = hparams.n_layer_all;
 
     // define a comparator for the buft -> ctx map to ensure that the order is well-defined:
@@ -387,7 +403,12 @@ void llama_kv_cache::init_rotation(const char * name_tag) {
                 continue;
             }
 
-            const auto buft = ggml_backend_buffer_get_type(cache->buffer);
+            // Keep the small Hadamard rotation matrices on the layer's compute device so Q/K/V
+            // rotations stay fused with the layer's GPU ops instead of causing extra GPU<->CPU splits
+            // when the KV cache itself lives in CPU RAM (BMOE_KV_CPU).
+            auto * dev_layer = model.dev_layer(layer.il);
+            const auto buft = dev_layer ? ggml_backend_dev_buffer_type(dev_layer)
+                                        : ggml_backend_buffer_get_type(cache->buffer);
             auto & ctx = ctx_map[buft];
             if (!ctx) {
                 ggml_init_params params = { 2*layers.size()*ggml_tensor_overhead(), nullptr, true };
@@ -432,7 +453,7 @@ void llama_kv_cache::clear(bool data) {
 
     if (data) {
         for (auto & [_, buf] : ctxs_bufs) {
-            ggml_backend_buffer_clear(buf.get(), 0);
+            llama_memory_buffer_clear_zero(buf.get());
         }
     }
 }

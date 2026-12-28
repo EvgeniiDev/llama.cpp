@@ -3431,6 +3431,17 @@ ggml_tensor * llm_graph_context::build_attn_mha(
     if (use_flash_attn) {
         GGML_ASSERT(!bias || bias_idxs);
 
+        const ggml_tensor * k_base = k;
+        while (k_base && k_base->view_src) {
+            k_base = k_base->view_src;
+        }
+        static const bool force_fa_cpu = []() {
+            const char * env = std::getenv("BMOE_FA_CPU");
+            return env && env[0] && (std::strcmp(env, "1") == 0 || std::strcmp(env, "true") == 0 || std::strcmp(env, "on") == 0);
+        }();
+        const bool kv_on_cpu = force_fa_cpu && backend_cpu != nullptr && k_base && k_base->buffer &&
+            ggml_backend_buffer_get_type(k_base->buffer) == ggml_backend_cpu_buffer_type();
+
         if (k_scale) {
             q = ggml_mul(ctx0, q, k_scale);
         }
@@ -3442,10 +3453,16 @@ ggml_tensor * llm_graph_context::build_attn_mha(
         // this can happen when KV cache is not used (e.g. an embedding model with non-causal attn)
         if (k->type == GGML_TYPE_F32) {
             k = ggml_cast(ctx0, k, GGML_TYPE_F16);
+            if (kv_on_cpu) {
+                ggml_backend_sched_set_tensor_backend(sched, k, backend_cpu);
+            }
         }
 
         if (v->type == GGML_TYPE_F32) {
             v = ggml_cast(ctx0, v, GGML_TYPE_F16);
+            if (kv_on_cpu) {
+                ggml_backend_sched_set_tensor_backend(sched, v, backend_cpu);
+            }
         }
 
         if (kv_rows) {
@@ -3454,6 +3471,9 @@ ggml_tensor * llm_graph_context::build_attn_mha(
         } else {
             cur = ggml_flash_attn_ext(ctx0, q, k, v, kq_mask, kq_scale, hparams.f_max_alibi_bias,
                                       hparams.attn_soft_cap ? hparams.f_attn_logit_softcapping : 0.0f);
+        }
+        if (kv_on_cpu) {
+            ggml_backend_sched_set_tensor_backend(sched, cur, backend_cpu);
         }
         res->add_fused_node({kv_rows ? LLM_FUSED_OP_FLASH_ATTN_KV_ROWS : LLM_FUSED_OP_FLASH_ATTN, cur, il});
 

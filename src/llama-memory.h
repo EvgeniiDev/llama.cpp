@@ -58,6 +58,10 @@ struct llama_memory_bufs {
     const bool no_alloc;
 };
 
+// zero a memory buffer, using demand-paged MADV_DONTNEED on large Linux CPU buffers
+// so unused KV pages do not consume physical RAM until written
+void llama_memory_buffer_clear_zero(ggml_backend_buffer_t buf);
+
 enum llama_memory_status {
     LLAMA_MEMORY_STATUS_SUCCESS = 0,
     LLAMA_MEMORY_STATUS_NO_UPDATE,

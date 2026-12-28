@@ -591,11 +591,20 @@ llama_context::llama_context(
         backend_ptrs.clear();
         backend_buf_exp_size.clear();
 
+        bool has_large_cpu_memory = false;
+        if (memory) {
+            const auto mb = memory->memory_breakdown();
+            const auto it = mb.find(ggml_backend_cpu_buffer_type());
+            if (it != mb.end() && it->second >= (64u << 20)) {
+                has_large_cpu_memory = true;
+            }
+        }
+
         for (auto & backend : backends) {
             auto * buft = ggml_backend_get_default_buffer_type(backend.get());
             auto backend_type = ggml_backend_dev_type(ggml_backend_get_device(backend.get()));
 
-            if (backend_type == GGML_BACKEND_DEVICE_TYPE_CPU && !model.devices.empty()) {
+            if (backend_type == GGML_BACKEND_DEVICE_TYPE_CPU && !model.devices.empty() && !has_large_cpu_memory) {
                 // use the host buffer of the first device CPU for faster transfer of the intermediate state
                 const auto & dev = model.devices[0];
                 auto * host_buft = ggml_backend_dev_host_buffer_type(dev.dev);
@@ -755,8 +764,28 @@ void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
             // TODO: make this descriptor-specific; model.dev_layer() preserves the current behavior,
             // but is still wrong for cases like --no-kv-offload.
             ggml_backend_dev_t device_layer = model.dev_layer(node.il);
+            ggml_backend_dev_t device_kv = nullptr;
+            if (node.op == LLM_FUSED_OP_FLASH_ATTN || node.op == LLM_FUSED_OP_FLASH_ATTN_KV_ROWS) {
+                const ggml_tensor * k_base = node.tensor->src[1];
+                while (k_base) {
+                    if (k_base->view_src) {
+                        k_base = k_base->view_src;
+                    } else if (k_base->op == GGML_OP_CPY && k_base->src[0]) {
+                        k_base = k_base->src[0];
+                    } else {
+                        break;
+                    }
+                }
+                if (k_base && k_base->buffer) {
+                    ggml_backend_buffer_type_t k_buft = ggml_backend_buffer_get_type(k_base->buffer);
+                    device_kv = ggml_backend_buft_get_device(k_buft);
+                    if (!device_kv && k_buft == ggml_backend_cpu_buffer_type() && backend_cpu) {
+                        device_kv = ggml_backend_get_device(backend_cpu);
+                    }
+                }
+            }
 
-            if (device_fused != device_layer) {
+            if (device_fused != device_layer && device_fused != device_kv) {
                 LLAMA_LOG_WARN("%s: layer %d is assigned to device %s but %s "
                         "is assigned to device %s (usually due to missing support)\n",
                         func, node.il,
