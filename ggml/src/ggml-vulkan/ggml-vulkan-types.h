@@ -768,6 +768,10 @@ struct vk_device_struct {
     std::condition_variable compile_cv;
 
     uint32_t debug_cmdbuf_idx {};
+    // Monotonic queue submission counter used to coalesce back-to-back UMA host-read barriers
+    // (e.g., 96 consecutive GDN recurrent tensor reads during context checkpoint creation).
+    std::atomic<uint64_t> submit_gen { 0 };
+    uint64_t host_read_synced_gen = UINT64_MAX;
 
     vk::PhysicalDevice physical_device;
     vk::PhysicalDeviceProperties properties;

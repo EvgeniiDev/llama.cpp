@@ -1779,8 +1779,11 @@ bool llama_model_loader::load_all_data(
         alignment = std::max(file->read_alignment(), alignment);
     }
 
-    // Buffer size: balance between memory usage and I/O efficiency
-    const size_t buffer_size = alignment != 1 ? LLAMA_DIRECT_IO_BUFFER_SIZE + 2 * alignment : 1 * 1024 * 1024;
+    // Buffer size: balance between memory usage and I/O efficiency.
+    // 4 x 4 MiB (16 MiB total) saturates NVMe O_DIRECT without bloating UMA driver BO caches
+    // (64 MiB x 4 = 256 MiB left 128+ MiB pinned in Mesa agx_bo_cache on 16 GiB Apple UMA).
+    const size_t direct_io_chunk = std::min<size_t>(LLAMA_DIRECT_IO_BUFFER_SIZE, 4 * 1024 * 1024);
+    const size_t buffer_size = alignment != 1 ? direct_io_chunk + 2 * alignment : 1 * 1024 * 1024;
 
     std::vector<ggml_backend_buffer_t> host_buffers;
     std::vector<ggml_backend_event_t> events;

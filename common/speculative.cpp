@@ -4636,12 +4636,10 @@ void common_speculative_draft(common_speculative * spec) {
 void common_speculative_accept(common_speculative * spec, llama_seq_id seq_id, uint16_t n_accepted) {
     common_speculative_impl * impl = spec->impl_last[seq_id];
 
-    if (impl == nullptr) {
-        GGML_ASSERT(n_accepted == 0);
-        return;
-    }
-
-    {
+    // An external drafter (e.g., hybrid N-gram lookup before the first driver draft step) can
+    // produce accepted tokens while impl_last[seq_id] is still null. Skip primary stats and still
+    // notify all driver impls with is_other=true so stateful heads (MTP) stay synchronized.
+    if (impl != nullptr) {
         common_time_meas tm(impl->t_accept_us, !impl->gen_perf);
 
         if (impl->n_acc_tokens_per_pos.size() < n_accepted) {

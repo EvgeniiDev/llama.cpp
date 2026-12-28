@@ -11654,6 +11654,11 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
                                 // Intel Xe1 regresses, see PR 25494
                                 (ctx->device->vendor_id != VK_VENDOR_ID_INTEL || xe_fa_rows_prefill ||
                                  (ctx->device->coopmat_support && ctx->device->architecture != vk_device_architecture::INTEL_XE1)) &&
+                                // Apple UMA (tight wired DRM GEM budget): cap F16 KV dequant scratch at 64 MiB
+                                // (~16K KV tokens on Qwen3.5) so prefill keeps fast FA_COOPMAT1 up to 16K while
+                                // 32K-128K falls back cleanly to O(1) VRAM native quantized FA without OOM.
+                                (ctx->device->vendor_id != VK_VENDOR_ID_APPLE || dequant_kv_sz <= (64ull << 20) ||
+                                 getenv("BMOE_APPLE_DEQUANT_KV") != nullptr) &&
                                 (dequant_cache || !fa_cm2_ok || cm2_dequant_kv || rows_compact);
     const bool use_kv_rows = kv_rows && (!use_dequant_kv || dequant_cache);
     const bool compact_kv = kv_rows && use_dequant_kv && !dequant_cache;
@@ -12078,7 +12083,15 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
 
     if (use_dequant_kv) {
         if (ctx->prealloc_size_x < dequant_kv_sz) {
-            ctx->prealloc_size_x = dequant_kv_sz;
+            if (ctx->device->vendor_id == VK_VENDOR_ID_APPLE) {
+                // Grow in 16 MiB steps (capped at 64 MiB) instead of +1 MiB per 256 KV tokens,
+                // avoiding dozens of mid-prefill ggml_vk_synchronize() stalls and GEM BO churn.
+                const size_t step = 16ull << 20;
+                const size_t rounded = ((dequant_kv_sz + step - 1) / step) * step;
+                ctx->prealloc_size_x = std::min<size_t>(rounded, std::max<size_t>(dequant_kv_sz, 64ull << 20));
+            } else {
+                ctx->prealloc_size_x = dequant_kv_sz;
+            }
             ggml_vk_preallocate_buffers(ctx, subctx);
         }
         vk_subbuffer k_dst = vk_subbuffer{ ctx->prealloc_x, 0,    k_sz };
@@ -22492,6 +22505,9 @@ void vk_queue_handle_synchronized::submit(vk::ArrayProxy<const vk::SubmitInfo> s
         device_guard = std::unique_lock<std::mutex>(*device_submit_mutex);
     }
     std::lock_guard<std::mutex> guard(mutex);
+    if (auto dev = device.lock()) {
+        dev->submit_gen.fetch_add(1, std::memory_order_release);
+    }
     try {
         queue.submit(submits, fence);
     } catch (vk::DeviceLostError &) {
@@ -22507,6 +22523,9 @@ void vk_queue_handle_unsynchronized::submit(vk::ArrayProxy<const vk::SubmitInfo>
     std::unique_lock<std::mutex> device_guard;
     if (device_submit_mutex) {
         device_guard = std::unique_lock<std::mutex>(*device_submit_mutex);
+    }
+    if (auto dev = device.lock()) {
+        dev->submit_gen.fetch_add(1, std::memory_order_release);
     }
     try {
         queue.submit(submits, fence);
