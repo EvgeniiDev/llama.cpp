@@ -1943,7 +1943,7 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     mctx             (params.mctx),
     cross            (params.cross),
     moe_cache        (params.moe_cache),
-    hdmd             (model.hdmd.rot.empty() ? nullptr : &model.hdmd),
+    hdmd             (params.hdmd ? params.hdmd : ((!model.hdmd.rot.empty() || !model.hdmd.inv.empty()) ? &model.hdmd : nullptr)),
     layer_inp_dev    (params.layer_inp_dev),
     layer_inp_src    (params.layer_inp_src),
     h_nextn_dev      (params.h_nextn_dev),
@@ -2009,6 +2009,21 @@ ggml_tensor * llm_graph_context::build_hadamard_input(
     x = llama_mul_mat_hadamard(ctx0, x, t.rot);
     res->set_hdmd_input(cur, t.rot, x);
     return x;
+}
+
+ggml_tensor * llm_graph_context::build_embd_rows(
+          ggml_tensor * tok_embd,
+          ggml_tensor * ids) const {
+    ggml_tensor * cur = ggml_get_rows(ctx0, tok_embd, ids);
+    if (hdmd) {
+        if (const auto it = hdmd->inv.find(tok_embd); it != hdmd->inv.end()) {
+            cur = llama_mul_mat_hadamard(ctx0, cur, it->second.rot);
+            if (it->second.signs) {
+                cur = ggml_mul(ctx0, cur, it->second.signs);
+            }
+        }
+    }
+    return cur;
 }
 
 static ggml_tensor * build_rope_impl(ggml_context * ctx, ggml_tensor * cur, ggml_tensor * pos, const llama_hparams & hparams, const llama_rope_params & rp) {

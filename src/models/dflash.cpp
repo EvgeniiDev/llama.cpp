@@ -514,9 +514,10 @@ ggml_tensor * llama_model_dflash::graph_base::build_inp_tokens() {
 ggml_tensor * llama_model_dflash::graph_base::build_layers(ggml_tensor * inp_tokens) {
     const float kq_scale = hparams.f_attention_scale != 0.0f ? hparams.f_attention_scale : 1.0f/sqrtf(float(n_embd_head));
 
+    // a Hadamard-latent target table gets its inverse transform (the draft borrows it through ctx_other)
     ggml_tensor * inpL = model.dspark_mask_embd
         ? build_dspark_inp_block(*this, model, inp_tokens)
-        : ggml_get_rows(ctx0, get_tok_embd(*this, model), inp_tokens);
+        : build_embd_rows(get_tok_embd(*this, model), inp_tokens);
     if (model.tok_norm && !model.dspark_mask_embd) {
         inpL = build_norm(inpL, model.tok_norm, nullptr, LLM_NORM_RMS, -1);
     }

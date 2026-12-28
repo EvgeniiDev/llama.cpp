@@ -61,13 +61,14 @@ uint mm_load_vec_a() {
     case GGML_TYPE_Q4_0:
     case GGML_TYPE_Q4_1:
     case GGML_TYPE_Q5_1:
+    case GGML_TYPE_Q4_K:
+    case GGML_TYPE_Q5_K:
+    case GGML_TYPE_Q6_K:
         return 8u;
     case GGML_TYPE_Q2_0:
     case GGML_TYPE_Q5_0:
     case GGML_TYPE_Q8_0:
     case GGML_TYPE_Q2_K:
-    case GGML_TYPE_Q4_K:
-    case GGML_TYPE_Q5_K:
         return 4u;
     default:
         return 2u;
@@ -440,20 +441,40 @@ void main() {
         if (warp_c < required_warp_c) {
 #endif
         [[unroll]] for (uint i = 0; i < BK; i += TK) {
-            [[unroll]] for (uint cm_row = 0; cm_row < cms_per_row; cm_row++) {
-                // Load from shared into cache
-                coopMatLoad(cache_a, buf_a, a_shmem_index(warp_r * WM + cm_row * TM, i / 2), a_shmem_stride(), gl_CooperativeMatrixLayoutRowMajor);
-
+            if (cms_per_row <= 4) {
+                const uint cache_a_size = cms_per_row <= 4 ? cms_per_row : 1;
+                coopmat<FLOAT_TYPE, gl_ScopeSubgroup, TM, TK, gl_MatrixUseA> cache_a_arr[cache_a_size];
+                [[unroll]] for (uint cm_row = 0; cm_row < cms_per_row; cm_row++) {
+                    coopMatLoad(cache_a_arr[cm_row], buf_a, a_shmem_index(warp_r * WM + cm_row * TM, i / 2), a_shmem_stride(), gl_CooperativeMatrixLayoutRowMajor);
+                }
                 [[unroll]] for (uint cm_col = 0; cm_col < cms_per_col; cm_col++) {
 #ifdef MUL_MAT_ID
                     if (warp_c * WN + cm_col * TN < _ne1) {
 #endif
                     coopMatLoad(cache_b, buf_b, (warp_c * WN + cm_col * TN) * SHMEM_STRIDE + i / 2, SHMEM_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
-
-                    sums[cm_col * cms_per_row + cm_row] = coopMatMulAdd(cache_a, cache_b, sums[cm_col * cms_per_row + cm_row]);
+                    [[unroll]] for (uint cm_row = 0; cm_row < cms_per_row; cm_row++) {
+                        sums[cm_col * cms_per_row + cm_row] = coopMatMulAdd(cache_a_arr[cm_row], cache_b, sums[cm_col * cms_per_row + cm_row]);
+                    }
 #ifdef MUL_MAT_ID
                     }
 #endif
+                }
+            } else {
+                [[unroll]] for (uint cm_row = 0; cm_row < cms_per_row; cm_row++) {
+                    // Load from shared into cache
+                    coopMatLoad(cache_a, buf_a, a_shmem_index(warp_r * WM + cm_row * TM, i / 2), a_shmem_stride(), gl_CooperativeMatrixLayoutRowMajor);
+
+                    [[unroll]] for (uint cm_col = 0; cm_col < cms_per_col; cm_col++) {
+#ifdef MUL_MAT_ID
+                        if (warp_c * WN + cm_col * TN < _ne1) {
+#endif
+                        coopMatLoad(cache_b, buf_b, (warp_c * WN + cm_col * TN) * SHMEM_STRIDE + i / 2, SHMEM_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+
+                        sums[cm_col * cms_per_row + cm_row] = coopMatMulAdd(cache_a, cache_b, sums[cm_col * cms_per_row + cm_row]);
+#ifdef MUL_MAT_ID
+                        }
+#endif
+                    }
                 }
             }
         }

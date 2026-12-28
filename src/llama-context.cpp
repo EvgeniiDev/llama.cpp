@@ -301,6 +301,22 @@ llama_context::llama_context(
         balloc = std::make_unique<llama_batch_allocr>(hparams.n_pos_per_embd(), llm_arch_supports_mixed_batch(model.arch) && params.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT);
     }
 
+    // Merge own and ctx_other Hadamard metadata so draft contexts borrowing target tok_embd / output
+    // (e.g. DFlash / DFlash2 on Prism Hadamard targets) automatically apply inverse/forward transforms.
+    {
+        auto h = std::make_unique<llama_hadamard>();
+        h->rot = model.hdmd.rot;
+        h->inv = model.hdmd.inv;
+        if (cparams.ctx_other != nullptr) {
+            const auto & oh = cparams.ctx_other->get_model().hdmd;
+            h->rot.insert(oh.rot.begin(), oh.rot.end());
+            h->inv.insert(oh.inv.begin(), oh.inv.end());
+        }
+        if (!h->rot.empty() || !h->inv.empty()) {
+            hdmd = std::move(h);
+        }
+    }
+
     if (cparams.rope_scaling_type == LLAMA_ROPE_SCALING_TYPE_UNSPECIFIED) {
         cparams.rope_scaling_type = hparams.rope_scaling_type_train;
     }
@@ -1985,6 +2001,31 @@ void llama_context::layer_inp_dev_alloc() {
         return;
     }
 
+    layer_inp_dev_dev = model.dev_output();
+    auto * buft = layer_inp_dev_dev ? ggml_backend_dev_buffer_type(layer_inp_dev_dev) : ggml_backend_cpu_buffer_type();
+
+    auto supports_type = [&](ggml_type type) {
+        ggml_backend_dev_t dev = layer_inp_dev_dev ? layer_inp_dev_dev
+                               : (backend_cpu ? ggml_backend_get_device(backend_cpu) : nullptr);
+        if (!dev) {
+            return false;
+        }
+        ggml_context_ptr        ctx(ggml_init({ ggml_tensor_overhead() * 8, nullptr, true }));
+        ggml_backend_buffer_ptr buf(ggml_backend_buft_alloc_buffer(buft, 0));
+
+        ggml_tensor * dev_buf = ggml_new_tensor_2d(ctx.get(), type,          1, 1);
+        ggml_tensor * src     = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, 1, 1);
+        ggml_tensor * idx_set = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I64, 1);
+        ggml_tensor * idx_get = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I32, 1);
+        for (ggml_tensor * t : { dev_buf, src, idx_set, idx_get }) {
+            t->buffer = buf.get();
+        }
+        return ggml_backend_dev_supports_op(dev, ggml_set_rows(ctx.get(), dev_buf, src, idx_set)) &&
+               ggml_backend_dev_supports_op(dev, ggml_get_rows(ctx.get(), dev_buf, idx_get));
+    };
+
+    const ggml_type layer_inp_type = supports_type(GGML_TYPE_BF16) ? GGML_TYPE_BF16 : GGML_TYPE_F32;
+
     ggml_init_params params = {
         /*.mem_size   =*/ ggml_tensor_overhead(),
         /*.mem_buffer =*/ nullptr,
@@ -1992,11 +2033,8 @@ void llama_context::layer_inp_dev_alloc() {
     };
     ctx_layer_inp_dev.reset(ggml_init(params));
 
-    layer_inp_dev = ggml_new_tensor_2d(ctx_layer_inp_dev.get(), GGML_TYPE_F32, n_layer_inp*model.hparams.n_embd, cparams.n_batch);
+    layer_inp_dev = ggml_new_tensor_2d(ctx_layer_inp_dev.get(), layer_inp_type, n_layer_inp*model.hparams.n_embd, cparams.n_batch);
     ggml_set_name(layer_inp_dev, "layer_inp_dev");
-
-    layer_inp_dev_dev = model.dev_output();
-    auto * buft = layer_inp_dev_dev ? ggml_backend_dev_buffer_type(layer_inp_dev_dev) : ggml_backend_cpu_buffer_type();
 
     buf_layer_inp_dev.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx_layer_inp_dev.get(), buft));
     if (!buf_layer_inp_dev) {
@@ -2009,8 +2047,9 @@ void llama_context::layer_inp_dev_alloc() {
         return;
     }
 
-    LLAMA_LOG_INFO("%s: %10s layer input buffer size = %8.2f MiB (%d layers)\n", __func__,
-            ggml_backend_buffer_name(buf_layer_inp_dev.get()), ggml_backend_buffer_get_size(buf_layer_inp_dev.get())/1024.0/1024.0, (int) n_layer_inp);
+    LLAMA_LOG_INFO("%s: %10s layer input buffer size = %8.2f MiB (%d layers, %s)\n", __func__,
+            ggml_backend_buffer_name(buf_layer_inp_dev.get()), ggml_backend_buffer_get_size(buf_layer_inp_dev.get())/1024.0/1024.0, (int) n_layer_inp,
+            ggml_type_name(layer_inp_dev->type));
 
     layer_inp_backend = layer_inp_dev_dev ? backend_from_dev(layer_inp_dev_dev) : nullptr;
     if (layer_inp_backend && !ev_layer_inp_written) {
@@ -3647,8 +3686,8 @@ ggml_cgraph * llama_context::graph_reserve(
     auto * gf = model.build_graph(gparams);
 
     // check the graph before scheduling: cross-backend copies break the producer chain that the check follows
-    if (!hadamard_verified && gf && (!model.hdmd.rot.empty() || !model.hdmd.inv.empty())) {
-        llama_verify_hadamard_graph(gf, model.hdmd.rot, model.hdmd.inv, moe_cache.get());
+    if (!hadamard_verified && gf && hdmd && (!hdmd->rot.empty() || !hdmd->inv.empty())) {
+        llama_verify_hadamard_graph(gf, hdmd->rot, hdmd->inv, moe_cache.get());
         hadamard_verified = true;
     }
 
@@ -3703,6 +3742,7 @@ llm_graph_params llama_context::graph_params(
         /*.mctx        =*/ mctx,
         /*.cross       =*/ &cross,
         /*.moe_cache   =*/ moe_cache.get(),
+        /*.hdmd        =*/ hdmd.get(),
         /*.layer_inp_dev =*/ layer_inp_dev,
         /*.layer_inp_src =*/ supports_embd_row() ? cparams.ctx_other->get_layer_inp_dev() : nullptr,
         /*.h_nextn_dev   =*/ cparams.embeddings_nextn_dev ? h_nextn_dev : nullptr,

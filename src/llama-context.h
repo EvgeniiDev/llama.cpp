@@ -558,6 +558,9 @@ private:
     // env: LLAMA_GRAPH_REUSE_DISABLE
     bool graph_reuse_disable = false;
 
+    // combined Hadamard metadata (own model + ctx_other for borrowed tok_embd / output)
+    std::unique_ptr<llama_hadamard> hdmd;
+
     // true after the prism.hadamard coverage check passes on a reserved graph
     bool hadamard_verified = false;
 
