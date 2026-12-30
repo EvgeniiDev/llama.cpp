@@ -819,6 +819,7 @@ void process_shaders() {
     string_to_spv("top_k_rows_i32", "top_k_rows.comp", {{"OUT_TYPE", "int"}, {"IS_LIST", "1"}});
     string_to_spv("top_k_rows_f16", "top_k_rows.comp", {{"OUT_TYPE", "uint16_t"}, {"IS_LIST", "0"}});
     string_to_spv("top_k_rows_f32", "top_k_rows.comp", {{"OUT_TYPE", "uint"}, {"IS_LIST", "0"}});
+    string_to_spv("dflash2_conv_f32", "dflash2_conv.comp", {});
     string_to_spv("cumsum_f32", "cumsum.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"D_TYPE", "float"}}));
     string_to_spv("cumsum_multipass1_f32", "cumsum_multipass1.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"D_TYPE", "float"}}));
     string_to_spv("cumsum_multipass2_f32", "cumsum_multipass2.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"D_TYPE", "float"}}));

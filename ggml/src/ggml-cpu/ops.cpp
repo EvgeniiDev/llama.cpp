@@ -12460,12 +12460,66 @@ static void ggml_compute_forward_internal_saxpy(
 
 typedef void (*ggml_internal_op_fun)(const ggml_compute_params * params, ggml_tensor * dst);
 
+static void ggml_compute_forward_dflash2_conv(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    const ggml_tensor * hidden  = dst->src[0];
+    const ggml_tensor * dynamic = dst->src[1];
+    const ggml_tensor * base    = dst->src[2];
+
+    GGML_ASSERT(hidden->type == GGML_TYPE_F32 && dynamic->type == GGML_TYPE_F32 &&
+                base->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32);
+    GGML_ASSERT(ggml_is_contiguous(hidden) && ggml_is_contiguous(dynamic) &&
+                ggml_is_contiguous(base) && ggml_is_contiguous(dst));
+
+    const int64_t hidden_size = hidden->ne[0];
+    const int64_t n_tokens    = hidden->ne[1];
+    const int64_t kernel_size = base->ne[1];
+    const int64_t n_blocks    = ggml_get_op_params_i32(dst, GGML_INTERNAL_OP_PARAMS + 0);
+    const int64_t group_size  = ggml_get_op_params_i32(dst, GGML_INTERNAL_OP_PARAMS + 1);
+    const int64_t side        = ggml_get_op_params_i32(dst, GGML_INTERNAL_OP_PARAMS + 2);
+    const int64_t block_size  = n_tokens / n_blocks;
+    const int64_t n_groups    = hidden_size / group_size;
+    const int64_t n_taps      = std::min(kernel_size, block_size);
+
+    const float * h_d = (const float *) hidden->data;
+    const float * y_d = (const float *) dynamic->data;
+    const float * b_d = (const float *) base->data;
+    float       * o_d = (float *)       dst->data;
+
+    const int64_t dyn_side = kernel_size * n_groups;
+    const int64_t dyn_tok  = 2 * dyn_side;
+
+    const int64_t t0 = n_tokens * params->ith / params->nth;
+    const int64_t t1 = n_tokens * (params->ith + 1) / params->nth;
+
+    for (int64_t t = t0; t < t1; ++t) {
+        const int64_t p       = t % block_size;
+        const int64_t max_tap = std::min(p + 1, n_taps);
+        const float * y_tok   = y_d + t * dyn_tok + side * dyn_side;
+        float       * out_row = o_d + t * hidden_size;
+
+        for (int64_t c = 0; c < hidden_size; ++c) {
+            const int64_t g = c / group_size;
+            float sum = 0.0f;
+            for (int64_t tap = 0; tap < max_tap; ++tap) {
+                const float wb = b_d[(side * kernel_size + tap) * hidden_size + c];
+                const float wy = y_tok[tap * n_groups + g];
+                const float hv = h_d[(t - tap) * hidden_size + c];
+                sum += (wb + wy) * hv;
+            }
+            out_row[c] = sum;
+        }
+    }
+}
+
 static const struct {
     const char         * id;
     ggml_internal_op_fun fun;
 } ggml_internal_ops[] = {
-    { "ggml_internal_saxpy",      ggml_compute_forward_internal_saxpy },
-    { "ggml_internal_top_k_rows", ggml_compute_forward_top_k_rows     },
+    { "ggml_internal_saxpy",        ggml_compute_forward_internal_saxpy },
+    { "ggml_internal_top_k_rows",   ggml_compute_forward_top_k_rows     },
+    { "ggml_internal_dflash2_conv", ggml_compute_forward_dflash2_conv   },
 };
 
 static ggml_internal_op_fun ggml_internal_op_find(const char * id) {

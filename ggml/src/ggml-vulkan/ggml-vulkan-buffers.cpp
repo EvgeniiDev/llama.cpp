@@ -1,9 +1,22 @@
 #include "ggml-vulkan-common.h"
 
+#include <algorithm>
+#include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <mutex>
 #include <shared_mutex>
+#include <thread>
+#include <vector>
+
+#ifdef __linux__
+#include <linux/sched.h>
+#include <linux/sched/types.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
 
 static void * portable_aligned_malloc(size_t align, size_t size) {
 #ifdef _WIN32
@@ -24,6 +37,178 @@ static void portable_aligned_free(void * ptr) {
     std::free(ptr);
 #endif
 }
+
+// Persistent multi-threaded memcpy pool for large host <-> UMA Vulkan buffer transfers (>= 4 MiB).
+// Uses dynamic 512 KiB work-stealing tiles so heterogeneous big.LITTLE CPUs (e.g., Apple M5 4P+6E)
+// avoid straggler tails, plus best-effort Linux uclamp_min=1024 on worker threads so short bursts
+// interleaved with GPU waits immediately engage P-cores and full memory bandwidth.
+// Kill-switch: BMOE_NO_MT_MEMCPY=1. Optional thread count override: BMOE_MT_MEMCPY_THREADS=<1..16>.
+namespace {
+
+static constexpr size_t VK_MT_MEMCPY_THRESHOLD = 4u * 1024u * 1024u;
+static constexpr size_t VK_MT_MEMCPY_TILE      = 512u * 1024u;
+
+#ifdef __linux__
+static void vk_mt_worker_boost_uclamp() {
+#if defined(SYS_sched_getattr) && defined(SYS_sched_setattr) && defined(SCHED_FLAG_UTIL_CLAMP_MIN)
+    struct sched_attr attr;
+    std::memset(&attr, 0, sizeof(attr));
+    attr.size = sizeof(attr);
+    if (syscall(SYS_sched_getattr, 0, &attr, sizeof(attr), 0) == 0) {
+        attr.sched_flags |= SCHED_FLAG_UTIL_CLAMP_MIN | SCHED_FLAG_KEEP_POLICY | SCHED_FLAG_KEEP_PARAMS;
+        attr.sched_util_min = 1024u;
+        (void) syscall(SYS_sched_setattr, 0, &attr, 0);
+    }
+#endif
+}
+#endif
+
+static uint32_t vk_mt_memcpy_get_n_threads() {
+    static const uint32_t n_threads = []() -> uint32_t {
+        if (const char * env_no = std::getenv("BMOE_NO_MT_MEMCPY");
+            env_no && env_no[0] && std::strcmp(env_no, "0") != 0) {
+            return 1u;
+        }
+        const uint32_t hw = std::max<uint32_t>(1u, std::thread::hardware_concurrency());
+        uint32_t nt = std::min<uint32_t>(6u, hw);
+        if (const char * env_nt = std::getenv("BMOE_MT_MEMCPY_THREADS"); env_nt && env_nt[0]) {
+            char * end = nullptr;
+            const unsigned long parsed = std::strtoul(env_nt, &end, 10);
+            if (end != env_nt) {
+                nt = std::clamp<uint32_t>((uint32_t) parsed, 1u, std::min<uint32_t>(16u, hw));
+            }
+        }
+        return nt;
+    }();
+    return n_threads;
+}
+
+struct vk_mt_memcpy_pool {
+    std::mutex dispatch_mtx;
+    std::mutex state_mtx;
+    std::condition_variable cv_start;
+    std::condition_variable cv_done;
+    std::vector<std::thread> workers;
+
+    uint8_t * dst = nullptr;
+    const uint8_t * src = nullptr;
+    size_t total_size = 0;
+    std::atomic<size_t> next_off { 0 };
+    uint64_t gen = 0;
+    size_t remaining = 0;
+    bool stop = false;
+
+    explicit vk_mt_memcpy_pool(uint32_t n_threads) {
+        const size_t n_workers = n_threads > 1u ? (size_t)(n_threads - 1u) : 0u;
+        workers.reserve(n_workers);
+        for (size_t i = 0; i < n_workers; ++i) {
+            workers.emplace_back([this]() { worker_loop(); });
+        }
+    }
+
+    ~vk_mt_memcpy_pool() {
+        {
+            std::lock_guard<std::mutex> dlock(dispatch_mtx);
+            std::lock_guard<std::mutex> slock(state_mtx);
+            stop = true;
+        }
+        cv_start.notify_all();
+        for (auto & th : workers) {
+            if (th.joinable()) {
+                th.join();
+            }
+        }
+    }
+
+    void run_tiles(uint8_t * d, const uint8_t * s, size_t n) {
+        for (;;) {
+            const size_t off = next_off.fetch_add(VK_MT_MEMCPY_TILE, std::memory_order_relaxed);
+            if (off >= n) {
+                break;
+            }
+            const size_t len = std::min(VK_MT_MEMCPY_TILE, n - off);
+            std::memcpy(d + off, s + off, len);
+        }
+    }
+
+    void worker_loop() {
+#ifdef __linux__
+        vk_mt_worker_boost_uclamp();
+#endif
+        uint64_t last_gen = 0;
+        for (;;) {
+            uint8_t * d = nullptr;
+            const uint8_t * s = nullptr;
+            size_t n = 0;
+            {
+                std::unique_lock<std::mutex> lock(state_mtx);
+                cv_start.wait(lock, [&]() { return stop || gen != last_gen; });
+                if (stop) {
+                    return;
+                }
+                last_gen = gen;
+                d = dst;
+                s = src;
+                n = total_size;
+            }
+
+            run_tiles(d, s, n);
+
+            {
+                std::lock_guard<std::mutex> lock(state_mtx);
+                if (--remaining == 0) {
+                    cv_done.notify_one();
+                }
+            }
+        }
+    }
+
+    void copy(void * d, const void * s, size_t n) {
+        if (workers.empty()) {
+            std::memcpy(d, s, n);
+            return;
+        }
+        std::unique_lock<std::mutex> dlock(dispatch_mtx, std::try_to_lock);
+        if (!dlock.owns_lock()) {
+            // Another thread is already saturating memory bandwidth via the pool.
+            std::memcpy(d, s, n);
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> slock(state_mtx);
+            dst = static_cast<uint8_t *>(d);
+            src = static_cast<const uint8_t *>(s);
+            total_size = n;
+            next_off.store(0, std::memory_order_relaxed);
+            remaining = workers.size();
+            ++gen;
+        }
+        cv_start.notify_all();
+
+        run_tiles(static_cast<uint8_t *>(d), static_cast<const uint8_t *>(s), n);
+
+        {
+            std::unique_lock<std::mutex> slock(state_mtx);
+            cv_done.wait(slock, [&]() { return remaining == 0; });
+        }
+    }
+};
+
+static inline void ggml_vk_memcpy_mt(void * dst, const void * src, size_t size) {
+    if (size < VK_MT_MEMCPY_THRESHOLD) {
+        std::memcpy(dst, src, size);
+        return;
+    }
+    const uint32_t n_threads = vk_mt_memcpy_get_n_threads();
+    if (n_threads <= 1u) {
+        std::memcpy(dst, src, size);
+        return;
+    }
+    static vk_mt_memcpy_pool pool(n_threads);
+    pool.copy(dst, src, size);
+}
+
+} // namespace
 
 ggml_backend_buffer_type_i ggml_backend_vk_buffer_type_interface = {
     /* .get_name            = */ ggml_backend_vk_buffer_type_name,
@@ -255,6 +440,345 @@ vk_buffer ggml_vk_create_buffer_device(vk_device& device, size_t size) {
     return buf;
 }
 
+static vk_context ggml_vk_begin_sync_ctx(vk_device & device, vk_command_pool & pool);
+static void ggml_vk_submit_sync(vk_device & device, vk_context & subctx);
+
+static size_t ggml_vk_sparse_chunk_bytes(size_t alignment) {
+    size_t chunk = (size_t) 4u << 20; // 4 MiB default (~7.2K tokens per commit on 256K Ornith)
+    if (const char * env_mb = std::getenv("BMOE_SPARSE_KV_CHUNK_MB"); env_mb && env_mb[0]) {
+        char * end = nullptr;
+        const unsigned long long mb = std::strtoull(env_mb, &end, 10);
+        if (end != env_mb && mb >= 1 && mb <= 64) {
+            chunk = (size_t) mb << 20;
+        }
+    }
+    const size_t min_align = std::max<size_t>(alignment, 65536u);
+    return ((chunk + min_align - 1) / min_align) * min_align;
+}
+
+vk_buffer ggml_vk_create_buffer_sparse(vk_device& device, size_t size) {
+    VK_LOG_DEBUG("ggml_vk_create_buffer_sparse(" << device->name << ", " << size << ")");
+    if (!device->sparse_binding_support) {
+        throw vk::OutOfDeviceMemoryError("Device does not support sparse buffer binding");
+    }
+    if (size > device->max_buffer_size) {
+        throw vk::OutOfDeviceMemoryError("Requested sparse buffer size exceeds device buffer size limit");
+    }
+
+    vk_buffer buf = std::make_shared<vk_buffer_struct>();
+    buf->is_sparse = true;
+
+    if (size == 0) {
+        buf->size = 0;
+        return buf;
+    }
+
+    // Pad creation size to 64 KiB so resourceOffset + size of every chunk stays aligned to sparse page alignment.
+    const size_t create_size = ((size + 65535u) / 65536u) * 65536u;
+    if (create_size > device->max_buffer_size) {
+        throw vk::OutOfDeviceMemoryError("Requested padded sparse buffer size exceeds device buffer size limit");
+    }
+
+    vk::BufferUsageFlags usage_flags = vk::BufferUsageFlagBits::eStorageBuffer |
+                                       vk::BufferUsageFlagBits::eTransferSrc |
+                                       vk::BufferUsageFlagBits::eTransferDst;
+    if (device->buffer_device_address) {
+        usage_flags |= vk::BufferUsageFlagBits::eShaderDeviceAddress;
+    }
+
+    vk::BufferCreateInfo buffer_create_info{
+        vk::BufferCreateFlagBits::eSparseBinding,
+        create_size,
+        usage_flags,
+        vk::SharingMode::eExclusive,
+        0,
+        nullptr,
+    };
+
+    buf->buffer = device->device.createBuffer(buffer_create_info);
+
+    vk::MemoryRequirements mem_req = device->device.getBufferMemoryRequirements(buf->buffer);
+    vk::PhysicalDeviceMemoryProperties mem_props = device->physical_device.getMemoryProperties();
+
+    const std::initializer_list<vk::MemoryPropertyFlags> req_flags_list = {
+        vk::MemoryPropertyFlagBits::eDeviceLocal,
+        vk::MemoryPropertyFlagBits::eDeviceLocal | vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent,
+        vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent,
+    };
+
+    uint32_t memory_type_idx = UINT32_MAX;
+    for (const auto & req_flags : req_flags_list) {
+        const std::vector<uint32_t> indices = ggml_vk_find_memory_properties(&mem_props, &mem_req, req_flags);
+        if (!indices.empty()) {
+            memory_type_idx = indices[0];
+            break;
+        }
+    }
+    if (memory_type_idx == UINT32_MAX) {
+        device->device.destroyBuffer(buf->buffer);
+        throw vk::OutOfDeviceMemoryError("No suitable memory type found for sparse buffer");
+    }
+
+    buf->device = device;
+    buf->size = size;
+    buf->ptr = nullptr;
+    // Never mark sparse buffers host-visible: backing memory is piecewise across chunks.
+    buf->memory_property_flags = vk::MemoryPropertyFlagBits::eDeviceLocal;
+    buf->sparse_memory_type_idx = memory_type_idx;
+    buf->sparse_aligned_size = mem_req.size;
+    buf->sparse_chunk_size = ggml_vk_sparse_chunk_bytes(mem_req.alignment);
+    const size_t n_chunks = (buf->sparse_aligned_size + buf->sparse_chunk_size - 1) / buf->sparse_chunk_size;
+    buf->sparse_chunks.assign(n_chunks, vk::DeviceMemory{});
+    buf->sparse_committed_bytes = 0;
+
+    if (device->buffer_device_address) {
+        const vk::BufferDeviceAddressInfo addressInfo(buf->buffer);
+        buf->bda_addr = device->device.getBufferAddress(addressInfo);
+    }
+
+    device->memory_logger->log_allocation(buf, size);
+    return buf;
+}
+
+static bool ggml_vk_buffer_sparse_is_range_committed(const vk_buffer& buf, size_t offset, size_t size) {
+    if (!buf || !buf->is_sparse || size == 0) {
+        return true;
+    }
+    std::lock_guard<std::mutex> lock(buf->sparse_mutex);
+    if (buf->sparse_chunk_size == 0 || buf->sparse_chunks.empty()) {
+        return true;
+    }
+    const size_t clamped_end = std::min(offset + size, buf->sparse_aligned_size);
+    if (offset >= clamped_end) {
+        return true;
+    }
+    const size_t c0 = offset / buf->sparse_chunk_size;
+    const size_t c1 = (clamped_end - 1) / buf->sparse_chunk_size;
+    for (size_t c = c0; c <= c1; ++c) {
+        if (!buf->sparse_chunks[c]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool ggml_vk_buffer_sparse_commit_ranges(vk_buffer& buf, const size_t * offsets, const size_t * sizes, size_t n_ranges) {
+    if (!buf || !buf->is_sparse || buf->size == 0 || n_ranges == 0) {
+        return true;
+    }
+
+    std::lock_guard<std::mutex> slock(buf->sparse_mutex);
+    if (buf->sparse_chunk_size == 0 || buf->sparse_chunks.empty()) {
+        return true;
+    }
+
+    std::vector<size_t> missing;
+    for (size_t i = 0; i < n_ranges; ++i) {
+        const size_t off = offsets[i];
+        const size_t sz  = sizes[i];
+        if (sz == 0 || off >= buf->sparse_aligned_size) {
+            continue;
+        }
+        const size_t end = std::min(off + sz, buf->sparse_aligned_size);
+        const size_t c0  = off / buf->sparse_chunk_size;
+        const size_t c1  = (end - 1) / buf->sparse_chunk_size;
+        for (size_t c = c0; c <= c1; ++c) {
+            if (!buf->sparse_chunks[c]) {
+                missing.push_back(c);
+            }
+        }
+    }
+
+    if (missing.empty()) {
+        return true;
+    }
+
+    std::sort(missing.begin(), missing.end());
+    missing.erase(std::unique(missing.begin(), missing.end()), missing.end());
+
+    vk_device & device = buf->device;
+    std::lock_guard<std::recursive_mutex> dev_lock(device->mutex);
+
+    vk::MemoryAllocateFlags mem_flags {};
+    if (device->buffer_device_address) {
+        mem_flags |= vk::MemoryAllocateFlagBits::eDeviceAddress;
+    }
+    const vk::MemoryPriorityAllocateInfoEXT mem_priority_info { 1.0f };
+    vk::MemoryAllocateFlagsInfo mem_flags_info { mem_flags };
+    if (device->memory_priority) {
+        mem_flags_info.setPNext(&mem_priority_info);
+    }
+
+    std::vector<vk::DeviceMemory> new_mems;
+    std::vector<vk::SparseMemoryBind> binds;
+    new_mems.reserve(missing.size());
+    binds.reserve(missing.size());
+
+    size_t added_bytes = 0;
+    try {
+        for (size_t c : missing) {
+            const size_t chunk_off = c * buf->sparse_chunk_size;
+            const size_t chunk_len = std::min(buf->sparse_chunk_size, buf->sparse_aligned_size - chunk_off);
+            vk::DeviceMemory mem = device->device.allocateMemory({ chunk_len, buf->sparse_memory_type_idx, &mem_flags_info });
+            new_mems.push_back(mem);
+            binds.push_back(vk::SparseMemoryBind{
+                chunk_off,
+                chunk_len,
+                mem,
+                0,
+                vk::SparseMemoryBindFlags{},
+            });
+            added_bytes += chunk_len;
+        }
+    } catch (const vk::SystemError& e) {
+        for (auto & mem : new_mems) {
+            device->device.freeMemory(mem);
+        }
+        GGML_LOG_ERROR("ggml_vulkan: sparse commit failed allocating %.2f MiB (%s)\n",
+                       (double) added_bytes / (1024.0 * 1024.0), e.what());
+        return false;
+    }
+
+    vk::SparseBufferMemoryBindInfo buf_bind_info{
+        buf->buffer,
+        static_cast<uint32_t>(binds.size()),
+        binds.data(),
+    };
+    vk::BindSparseInfo bind_info{};
+    bind_info.bufferBindCount = 1;
+    bind_info.pBufferBinds    = &buf_bind_info;
+
+    try {
+        {
+            std::unique_lock<std::mutex> submit_guard(device->queue_submit_mutex);
+            device->compute_queue->handle->lock();
+            try {
+                device->compute_queue->handle->queue.bindSparse(bind_info, device->sparse_fence);
+            } catch (...) {
+                device->compute_queue->handle->unlock();
+                throw;
+            }
+            device->compute_queue->handle->unlock();
+        }
+        VK_CHECK(device->device.waitForFences({ device->sparse_fence }, true, UINT64_MAX), "sparse commit waitForFences", device);
+        device->device.resetFences({ device->sparse_fence });
+    } catch (const vk::SystemError& e) {
+        for (auto & mem : new_mems) {
+            device->device.freeMemory(mem);
+        }
+        GGML_LOG_ERROR("ggml_vulkan: vkQueueBindSparse commit failed (%s)\n", e.what());
+        return false;
+    }
+
+    for (size_t i = 0; i < missing.size(); ++i) {
+        buf->sparse_chunks[missing[i]] = new_mems[i];
+    }
+    buf->sparse_committed_bytes += added_bytes;
+
+    // Zero-fill newly bound chunks on GPU so recycled driver BO cache pages never leave stale NaNs.
+    vk_context subctx = ggml_vk_begin_sync_ctx(device, device->transfer_queue->cmd_pool);
+    for (const auto & b : binds) {
+        subctx->s->buffer->buf.fillBuffer(buf->buffer, b.resourceOffset, b.size, 0u);
+    }
+    ggml_vk_submit_sync(device, subctx);
+
+    GGML_LOG_INFO("ggml_vulkan: sparse KV commit +%6.2f MiB (%6.2f / %6.2f MiB)\n",
+                  (double) added_bytes / (1024.0 * 1024.0),
+                  (double) buf->sparse_committed_bytes / (1024.0 * 1024.0),
+                  (double) buf->sparse_aligned_size / (1024.0 * 1024.0));
+    return true;
+}
+
+bool ggml_vk_buffer_sparse_commit_range(vk_buffer& buf, size_t offset, size_t size) {
+    return ggml_vk_buffer_sparse_commit_ranges(buf, &offset, &size, 1);
+}
+
+void ggml_vk_buffer_sparse_uncommit_all(vk_buffer& buf) {
+    if (!buf || !buf->is_sparse || buf->size == 0) {
+        return;
+    }
+
+    std::lock_guard<std::mutex> slock(buf->sparse_mutex);
+    if (buf->sparse_committed_bytes == 0) {
+        return;
+    }
+
+    std::vector<vk::SparseMemoryBind> binds;
+    std::vector<vk::DeviceMemory> to_free;
+    for (size_t c = 0; c < buf->sparse_chunks.size(); ++c) {
+        if (!buf->sparse_chunks[c]) {
+            continue;
+        }
+        const size_t chunk_off = c * buf->sparse_chunk_size;
+        const size_t chunk_len = std::min(buf->sparse_chunk_size, buf->sparse_aligned_size - chunk_off);
+        binds.push_back(vk::SparseMemoryBind{
+            chunk_off,
+            chunk_len,
+            VK_NULL_HANDLE,
+            0,
+            vk::SparseMemoryBindFlags{},
+        });
+        to_free.push_back(buf->sparse_chunks[c]);
+    }
+
+    if (binds.empty()) {
+        buf->sparse_committed_bytes = 0;
+        return;
+    }
+
+    vk_device & device = buf->device;
+    std::lock_guard<std::recursive_mutex> dev_lock(device->mutex);
+
+    vk::SparseBufferMemoryBindInfo buf_bind_info{
+        buf->buffer,
+        static_cast<uint32_t>(binds.size()),
+        binds.data(),
+    };
+    vk::BindSparseInfo bind_info{};
+    bind_info.bufferBindCount = 1;
+    bind_info.pBufferBinds    = &buf_bind_info;
+
+    const bool distinct_transfer = device->transfer_queue &&
+                                   device->transfer_queue->handle != device->compute_queue->handle;
+    {
+        std::unique_lock<std::mutex> submit_guard(device->queue_submit_mutex);
+        device->compute_queue->handle->lock();
+        if (distinct_transfer) {
+            device->transfer_queue->handle->lock();
+        }
+        try {
+            device->device.waitIdle();
+            device->compute_queue->handle->queue.bindSparse(bind_info, device->sparse_fence);
+        } catch (...) {
+            if (distinct_transfer) {
+                device->transfer_queue->handle->unlock();
+            }
+            device->compute_queue->handle->unlock();
+            throw;
+        }
+        if (distinct_transfer) {
+            device->transfer_queue->handle->unlock();
+        }
+        device->compute_queue->handle->unlock();
+    }
+
+    VK_CHECK(device->device.waitForFences({ device->sparse_fence }, true, UINT64_MAX), "sparse uncommit waitForFences", device);
+    device->device.resetFences({ device->sparse_fence });
+
+    const size_t freed_bytes = buf->sparse_committed_bytes;
+    for (auto & mem : to_free) {
+        device->device.freeMemory(mem);
+    }
+    for (auto & mem : buf->sparse_chunks) {
+        mem = vk::DeviceMemory{};
+    }
+    buf->sparse_committed_bytes = 0;
+
+    GGML_LOG_INFO("ggml_vulkan: sparse KV uncommit -%6.2f MiB (  0.00 / %6.2f MiB)\n",
+                  (double) freed_bytes / (1024.0 * 1024.0),
+                  (double) buf->sparse_aligned_size / (1024.0 * 1024.0));
+}
+
 void ggml_vk_destroy_buffer(vk_buffer& buf) {
     if (buf == nullptr) {
         return;
@@ -413,7 +937,7 @@ static void ggml_vk_submit_sync(vk_device & device, vk_context & subctx) {
     ggml_vk_ctx_end(subctx);
 
     for (auto & cpy : subctx->in_memcpys) {
-        memcpy(cpy.dst, cpy.src, cpy.n);
+        ggml_vk_memcpy_mt(cpy.dst, cpy.src, cpy.n);
     }
 
     for (auto & mset : subctx->memsets) {
@@ -426,7 +950,7 @@ static void ggml_vk_submit_sync(vk_device & device, vk_context & subctx) {
     ggml_vk_queue_command_pools_cleanup(device);
 
     for (auto & cpy : subctx->out_memcpys) {
-        memcpy(cpy.dst, cpy.src, cpy.n);
+        ggml_vk_memcpy_mt(cpy.dst, cpy.src, cpy.n);
     }
 }
 
@@ -602,15 +1126,19 @@ bool ggml_vk_buffer_write_async(vk_context subctx, vk_buffer& dst, size_t offset
 
 void ggml_vk_buffer_write_2d(vk_buffer& dst, size_t offset, const void * src, size_t spitch, size_t dpitch, size_t width, size_t height) {
     VK_LOG_DEBUG("ggml_vk_buffer_write_2d(" << width << ", " << height << ")");
+    if (dst->is_sparse && width > 0 && height > 0) {
+        const size_t span = (height - 1) * dpitch + width;
+        GGML_ASSERT(ggml_vk_buffer_sparse_commit_range(dst, offset, span));
+    }
     // Buffer is already mapped
     if(dst->memory_property_flags & vk::MemoryPropertyFlagBits::eHostVisible) {
         GGML_ASSERT(dst->memory_property_flags & vk::MemoryPropertyFlagBits::eHostCoherent);
 
         if (width == spitch && width == dpitch) {
-            memcpy((uint8_t *)dst->ptr + offset, src, width * height);
+            ggml_vk_memcpy_mt((uint8_t *)dst->ptr + offset, src, width * height);
         } else {
             for (size_t i = 0; i < height; i++) {
-                memcpy((uint8_t *)dst->ptr + offset + i * dpitch, (const uint8_t *) src + i * spitch, width);
+                ggml_vk_memcpy_mt((uint8_t *)dst->ptr + offset + i * dpitch, (const uint8_t *) src + i * spitch, width);
             }
         }
     } else {
@@ -720,6 +1248,40 @@ static bool ggml_vk_buffer_host_read_direct(const vk_buffer & buf) {
 void ggml_vk_buffer_read_2d(vk_buffer& src, size_t offset, void * dst, size_t spitch, size_t dpitch, size_t width, size_t height) {
     VK_LOG_DEBUG("ggml_vk_buffer_read_2d(" << src->buffer << ", " << offset << ", " << width << ", " << height << ")");
 
+    if (src->is_sparse && width > 0 && height > 0 &&
+        !ggml_vk_buffer_sparse_is_range_committed(src, offset, (height - 1) * spitch + width)) {
+        // Read piece-by-piece: zero-fill uncommitted chunks on host without allocating GPU RAM.
+        const size_t csz = src->sparse_chunk_size;
+        for (size_t row = 0; row < height; ++row) {
+            size_t row_off = offset + row * spitch;
+            size_t rem     = width;
+            uint8_t * out  = (uint8_t *) dst + row * dpitch;
+            while (rem > 0) {
+                const size_t c      = row_off / csz;
+                const size_t in_c   = row_off % csz;
+                const size_t step   = std::min(rem, csz - in_c);
+                bool bound = false;
+                {
+                    std::lock_guard<std::mutex> slock(src->sparse_mutex);
+                    bound = (c < src->sparse_chunks.size() && (bool) src->sparse_chunks[c]);
+                }
+                if (!bound) {
+                    std::memset(out, 0, step);
+                } else {
+                    std::lock_guard<std::recursive_mutex> guard(src->device->mutex);
+                    vk_context subctx = ggml_vk_begin_sync_ctx(src->device, src->device->transfer_queue->cmd_pool);
+                    bool ret = ggml_vk_buffer_read_2d_async(subctx, src, row_off, out, step, step, step, 1, true);
+                    GGML_ASSERT(ret);
+                    ggml_vk_submit_sync(src->device, subctx);
+                }
+                row_off += step;
+                out     += step;
+                rem     -= step;
+            }
+        }
+        return;
+    }
+
     if (ggml_vk_buffer_host_read_direct(src)) {
         GGML_ASSERT(src->memory_property_flags & vk::MemoryPropertyFlagBits::eHostCoherent);
 
@@ -742,10 +1304,10 @@ void ggml_vk_buffer_read_2d(vk_buffer& src, size_t offset, void * dst, size_t sp
         }
 
         if (width == spitch && width == dpitch) {
-            memcpy(dst, (const uint8_t *) src->ptr + offset, width * height);
+            ggml_vk_memcpy_mt(dst, (const uint8_t *) src->ptr + offset, width * height);
         } else {
             for (size_t i = 0; i < height; i++) {
-                memcpy((uint8_t *) dst + i * dpitch, (const uint8_t *) src->ptr + offset + i * spitch, width);
+                ggml_vk_memcpy_mt((uint8_t *) dst + i * dpitch, (const uint8_t *) src->ptr + offset + i * spitch, width);
             }
         }
     } else {
@@ -774,6 +1336,12 @@ void ggml_vk_buffer_copy_async(vk_context& ctx, vk_buffer& dst, size_t dst_offse
 }
 
 void ggml_vk_buffer_copy(vk_buffer& dst, size_t dst_offset, vk_buffer& src, size_t src_offset, size_t size) {
+    if (dst->is_sparse && size > 0) {
+        GGML_ASSERT(ggml_vk_buffer_sparse_commit_range(dst, dst_offset, size));
+    }
+    if (src->is_sparse && size > 0) {
+        GGML_ASSERT(ggml_vk_buffer_sparse_commit_range(src, src_offset, size));
+    }
     if (src->device == dst->device) {
         std::lock_guard<std::recursive_mutex> guard(src->device->mutex);
         VK_LOG_DEBUG("ggml_vk_buffer_copy(SINGLE_DEVICE, " << size << ")");
@@ -810,6 +1378,10 @@ void ggml_vk_buffer_memset_async(vk_context& ctx, vk_buffer& dst, size_t offset,
 
 void ggml_vk_buffer_memset(vk_buffer& dst, size_t offset, uint32_t c, size_t size) {
     VK_LOG_DEBUG("ggml_vk_buffer_memset(" << offset << ", " << c << ", " << size << ")");
+
+    if (dst->is_sparse && size > 0) {
+        GGML_ASSERT(ggml_vk_buffer_sparse_commit_range(dst, offset, size));
+    }
 
     if (dst->memory_property_flags & vk::MemoryPropertyFlagBits::eHostVisible &&
         dst->device->uma) {
@@ -933,9 +1505,13 @@ void ggml_vk_buffer_write_n(const vk_buffer_region * regions, size_t n) {
         if (r.size == 0) {
             continue;
         }
+        if (r.buf->is_sparse) {
+            vk_buffer b = r.buf;
+            GGML_ASSERT(ggml_vk_buffer_sparse_commit_range(b, r.offset, r.size));
+        }
         if (r.buf->memory_property_flags & vk::MemoryPropertyFlagBits::eHostVisible) {
             GGML_ASSERT(r.buf->memory_property_flags & vk::MemoryPropertyFlagBits::eHostCoherent);
-            memcpy((uint8_t *) r.buf->ptr + r.offset, r.host, r.size);
+            ggml_vk_memcpy_mt((uint8_t *) r.buf->ptr + r.offset, r.host, r.size);
             continue;
         }
         GGML_ASSERT(pending.empty() || r.buf->device == pending[0].buf->device);
@@ -977,6 +1553,9 @@ void ggml_vk_buffer_read_n(const vk_buffer_region * regions, size_t n) {
         if (ggml_vk_buffer_host_read_direct(r.buf)) {
             GGML_ASSERT(r.buf->memory_property_flags & vk::MemoryPropertyFlagBits::eHostCoherent);
             direct.push_back(r);
+        } else if (r.buf->is_sparse && !ggml_vk_buffer_sparse_is_range_committed(r.buf, r.offset, r.size)) {
+            vk_buffer b = r.buf;
+            ggml_vk_buffer_read(b, r.offset, r.host, r.size);
         } else {
             pending.push_back(r);
         }
@@ -1001,7 +1580,7 @@ void ggml_vk_buffer_read_n(const vk_buffer_region * regions, size_t n) {
         ggml_vk_submit_sync(device, subctx);
 
         for (const auto & r : direct) {
-            memcpy(r.host, (const uint8_t *) r.buf->ptr + r.offset, r.size);
+            ggml_vk_memcpy_mt(r.host, (const uint8_t *) r.buf->ptr + r.offset, r.size);
         }
     }
 
@@ -1032,6 +1611,12 @@ void ggml_vk_buffer_copy_n(const vk_buffer_copy_region * regions, size_t n) {
         vk_buffer_copy_region r = regions[i];
         if (r.size == 0) {
             continue;
+        }
+        if (r.dst->is_sparse) {
+            GGML_ASSERT(ggml_vk_buffer_sparse_commit_range(r.dst, r.dst_offset, r.size));
+        }
+        if (r.src->is_sparse) {
+            GGML_ASSERT(ggml_vk_buffer_sparse_commit_range(r.src, r.src_offset, r.size));
         }
         if (r.src->device != r.dst->device) {
             ggml_vk_buffer_copy(r.dst, r.dst_offset, r.src, r.src_offset, r.size);

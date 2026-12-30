@@ -2,6 +2,9 @@
 
 #include "llama-impl.h"
 
+#include <cstdlib>
+#include <cstring>
+
 void llama_model_dflash::load_tensors_dflash2() {
     LLAMA_LOAD_LOCALS;
 
@@ -75,6 +78,19 @@ ggml_tensor * llama_model_dflash::build_dflash2_conv(
     }
     if (!ggml_is_contiguous(dynamic) || dynamic->ne[1] != n_tokens) {
         dynamic = ggml_cont_2d(ctx0, dynamic, dynamic->ne[0], n_tokens);
+    }
+    static const bool no_fused_conv = std::getenv("BMOE_NO_FUSED_DFLASH2_CONV") != nullptr;
+    if (!no_fused_conv &&
+            hidden->type == GGML_TYPE_F32 &&
+            dynamic->type == GGML_TYPE_F32 &&
+            base->type == GGML_TYPE_F32 &&
+            ggml_is_contiguous(base)) {
+        ggml_tensor * args[] = { hidden, dynamic, base };
+        ggml_tensor * res = ggml_custom_4d(ctx0, GGML_TYPE_F32, hidden_size, n_tokens, 1, 1,
+                args, 3, nullptr, GGML_N_TASKS_MAX, const_cast<char *>("ggml_internal_dflash2_conv"));
+        const int32_t params[3] = { (int32_t) n_blocks, (int32_t) group_size, (int32_t) side };
+        memcpy(&res->op_params[GGML_INTERNAL_OP_PARAMS], params, sizeof(params));
+        return res;
     }
     ggml_tensor * blocks = ggml_reshape_3d(ctx0, hidden, hidden_size, block_size, n_blocks);
     ggml_tensor * coeffs = ggml_reshape_4d(ctx0, dynamic, n_groups, kernel_size, 2, n_tokens);

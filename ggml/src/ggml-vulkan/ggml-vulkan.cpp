@@ -292,7 +292,7 @@ void ggml_vk_print_device_lost_info(const vk_device& device) {
         GGML_LOG_ERROR("ggml_vulkan: device lost on %s\n", device->name.c_str());
     }
 }
-void * const vk_ptr_base = (void *)(uintptr_t) 0x1000;  // NOLINT
+void * const vk_ptr_base = (void *)(uintptr_t) 0x10000;  // NOLINT
 
 size_t vk_tensor_offset(const ggml_tensor * tensor) {
     if (tensor->view_src) {
@@ -374,6 +374,8 @@ static ggml_backend_buffer_t ggml_backend_vk_rp2_buffer_type_alloc_buffer(ggml_b
 static size_t ggml_backend_vk_rp2_buffer_type_get_alignment(ggml_backend_buffer_type_t buft);
 static size_t ggml_backend_vk_rp2_buffer_type_get_alloc_size(ggml_backend_buffer_type_t buft, const ggml_tensor * tensor);
 static bool ggml_vk_rp2_supports_mul_mat(const vk_device & device, const ggml_tensor * op);
+static ggml_backend_buffer_t ggml_backend_vk_sparse_buffer_type_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size);
+static size_t ggml_backend_vk_sparse_buffer_type_get_alignment(ggml_backend_buffer_type_t buft);
 
 uint32_t ggml_vk_concat_unit_size(ggml_type type) {
     const uint32_t type_size = ggml_type_size(type);
@@ -797,7 +799,7 @@ static void ggml_vk_create_pipeline_func(vk_device& device, vk_pipeline& pipelin
         shader_module_create_info = vk::ShaderModuleCreateInfo({}, spirv.size() * sizeof(uint32_t), spirv.data());
     }
 
-    if (device->coopmat2 && !device->coopmat2_decode_vector) {
+    if ((device->coopmat2 || device->coopmat2_fa_support) && !device->coopmat2_decode_vector) {
         const uint32_t * src   = spirv.empty() ? reinterpret_cast<const uint32_t *>(spv_data) : spirv.data();
         size_t           src_n = spirv.empty() ? spv_size / sizeof(uint32_t) : spirv.size();
         std::vector<uint32_t> stripped;
@@ -1569,6 +1571,29 @@ static vk_fa_tuning_params get_fa_tuning_params_coopmat2(const vk_device& device
 
     const bool small_rows = n_rows < 32;
 
+    if (device->vendor_id == VK_VENDOR_ID_APPLE) {
+        // Apple M5 (AGX3, 256 16-bit GPRs/thread): Borealis lowers workgroup-scope coopmat2
+        // to native 16x16 GEMM only when (Br/sg_m, Bc/sg_n, HSV_pad/sg_n) are multiples of 16
+        // (32x32@256 falls back to 8x8 matmad, while 64x32@128 with HSK=256 spills heavily
+        // because Qf16 alone fills all 256 hregs). Using (32, 32, 128) [sg=2x2] for small_rows
+        // and (64, 32, 256) [sg=4x2] for prefill keeps 16 Q rows/subgroup and native 16x16 GEMM.
+        static const bool force_br32 = std::getenv("BMOE_APPLE_FA_CM2_BR32") != nullptr;
+        const uint32_t hsk_pad = (hsk + 15u) & ~15u;
+        const uint32_t hsv_pad = (hsv + 15u) & ~15u;
+        const bool can_wg256 = ((hsk_pad | hsv_pad) % 32u) == 0u;
+        if (small_rows || force_br32 || !can_wg256) {
+            result.block_rows = 32;
+            result.block_cols = 32;
+            result.workgroup_size = 128;
+        } else {
+            result.block_rows = 64;
+            result.block_cols = 32;
+            result.workgroup_size = 256;
+        }
+        result.subgroup_size = device->subgroup_size;
+        return result;
+    }
+
     if (small_rows) {
         result.block_rows = 32;
         result.block_cols = 32;
@@ -1589,7 +1614,11 @@ static vk_fa_tuning_params get_fa_tuning_params_coopmat2(const vk_device& device
 vk_fa_tuning_params get_fa_tuning_params(const vk_device& device, uint32_t hsk, uint32_t hsv, uint32_t n_rows, uint32_t n_kv, uint32_t n_kv_heads, ggml_type k_type, ggml_type v_type, bool f32acc, uint32_t qk_ratio, bool kv_rows, bool allow_flip) {
     const uint32_t hsk_pad = (hsk + 15u) & ~15u;
     const uint32_t hsv_pad = (hsv + 15u) & ~15u;
-    const bool cm2_fa_ok = device->coopmat2 &&
+    static const bool apple_fa_cm2_quant_only = std::getenv("BMOE_APPLE_FA_CM2_QUANT_ONLY") != nullptr;
+    const bool fa_cm2_type_ok = device->coopmat2 ||
+                                (device->coopmat2_fa_support &&
+                                 (!apple_fa_cm2_quant_only || ggml_is_quantized(k_type) || ggml_is_quantized(v_type)));
+    const bool cm2_fa_ok = fa_cm2_type_ok &&
                            hsk <= device->coopmat2_max_dim && hsv <= device->coopmat2_max_dim &&
                            hsk_pad <= device->coopmat2_max_dim && hsv_pad <= device->coopmat2_max_dim;
     FaCodePath path = cm2_fa_ok ? FA_COOPMAT2 :
@@ -1626,6 +1655,21 @@ vk_fa_tuning_params get_fa_tuning_params(const vk_device& device, uint32_t hsk, 
     // scalar is faster than coopmat when N==1
     if (n_rows == 1 && (path == FA_COOPMAT1 || path == FA_COOPMAT2)) {
         path = FA_SCALAR;
+    }
+
+    // Apple M5: FA_COOPMAT2 (Br=64, Bc=32, WG=256) wins prefill (n_rows >= 32, +46% at 24K)
+    // while FA_SCALAR with split-K wins narrow decode / Tree-16 verify (n_rows < 32, +29% at 24K).
+    if (path == FA_COOPMAT2 && !device->coopmat2 && device->coopmat2_fa_support &&
+        device->vendor_id == VK_VENDOR_ID_APPLE) {
+        static const uint32_t apple_fa_cm2_min_rows = []() -> uint32_t {
+            if (const char * e = std::getenv("BMOE_APPLE_FA_CM2_MIN_ROWS"); e && e[0]) {
+                return (uint32_t) std::strtoul(e, nullptr, 10);
+            }
+            return 32u;
+        }();
+        if (n_rows < apple_fa_cm2_min_rows) {
+            path = FA_SCALAR;
+        }
     }
 
     switch (path) {
@@ -2878,7 +2922,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
 #endif
 
 #if defined(VK_NV_cooperative_matrix2)
-    if (device->coopmat2) {
+    if (device->coopmat2 || device->coopmat2_fa_support) {
         for (auto &fa : device->pipeline_flash_attn_f32_f16) {
             if (fa.first.path != FA_COOPMAT2) continue;
             const uint32_t Br = fa.first.Br;
@@ -3077,20 +3121,39 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     };
 
     auto add_narrow_n_cm1_tile = [&](std::vector<vk_tile_config>& configs, ggml_type type, uint32_t bn) {
-        constexpr uint32_t bm = 32, bk = 32;
+        // Apple M5 narrow-N tile tuning (BMOE_APPLE_NARROW_BM64 / BMOE_NO_APPLE_NARROW_OPT):
+        //   0 (default — +4.0% faster than BM64 on M5 Q4_K N=16/32): bm=32, wm=16, wg=64 (bn=16) / wg=128 (bn=32)
+        //   1 (opt-in): bm=64, wm=32, wg=64 (bn=16) / wg=128 (bn=32)
+        //   2 (opt-in): bm=64, wm=16, wg=128 (bn=16) / wg=256 (bn=32)
+        uint32_t apple_narrow_mode = 0;
+        if (ggml_vk_is_apple_gpu(device) && std::getenv("BMOE_NO_APPLE_NARROW_OPT") == nullptr) {
+            static const int env_mode = []() {
+                const char * e = std::getenv("BMOE_APPLE_NARROW_BM64");
+                return e == nullptr ? 0 : atoi(e);
+            }();
+            if (env_mode == 1 || env_mode == 2) {
+                apple_narrow_mode = (uint32_t) env_mode;
+            }
+        }
+        const uint32_t bm = apple_narrow_mode != 0 ? 64u : 32u;
+        constexpr uint32_t bk = 32;
         const uint32_t tm = device->coopmat_m, tn = device->coopmat_n, tk = device->coopmat_k;
 
         const bool rdna = device->architecture == AMD_RDNA3 || device->architecture == AMD_RDNA4;
         const uint32_t base_subgroup_size = rdna && device->subgroup_size_control ? device->subgroup_min_size : mul_mat_subgroup_size;
         const uint32_t subgroup_size = std::max(base_subgroup_size, tm);
 
-        const uint32_t wm = subgroup_size > 32 ? 32 : 16;
+        const uint32_t wm = (apple_narrow_mode == 1 && subgroup_size == 32u) ? 32u : (subgroup_size > 32 ? 32u : 16u);
         const uint32_t wn = std::min(bn, subgroup_size > 64 ? 32u : 16u);
         const uint32_t subgroup_count = (bm / wm) * (bn / wn);
         const uint32_t workgroup_size = subgroup_count * subgroup_size;
 
-        // Two-element loads need at least BK/2 invocations; eight-element loads must fit both tiles.
-        if (workgroup_size < bk / 2 || workgroup_size > std::min(bm, bn) * bk / 8) {
+        // Two-element loads need at least BK/2 invocations; eight-element loads must fit A
+        // (and B unless load_b is bounds-guarded for apple_narrow_mode == 2).
+        const uint32_t max_wg_a = bm * bk / 8;
+        const uint32_t max_wg_b = bn * bk / 8;
+        if (workgroup_size < bk / 2 || workgroup_size > max_wg_a ||
+            (apple_narrow_mode != 2 && workgroup_size > max_wg_b)) {
             return;
         }
 
@@ -4972,6 +5035,8 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         ggml_vk_create_pipeline(device, device->pipeline_top_k_rows[2], "top_k_rows_f32", top_k_rows_f32_len, top_k_rows_f32_data, "main", 6, sizeof(vk_op_top_k_rows_push_constants), {1, 1, 1}, {vk_top_k_rows_wg, vk_top_k_rows_max_top}, 1, true, true);
     }
 
+    ggml_vk_create_pipeline(device, device->pipeline_dflash2_conv_f32, "dflash2_conv_f32", dflash2_conv_f32_len, dflash2_conv_f32_data, "main", 4, sizeof(vk_op_dflash2_conv_push_constants), {64, 4, 1}, {64, 4}, 1);
+
     for (auto &s : device->pipeline_solve_tri_f32) {
         const vk_solve_tri_pipeline_state &state = s.first;
 
@@ -6176,6 +6241,10 @@ vk_device ggml_vk_get_device(size_t idx) {
                             getenv("GGML_VK_DISABLE_MULTI_ADD") == nullptr;
 
         device->shader_int64 = device_features2.features.shaderInt64;
+        device->sparse_binding_support =
+            (device_features2.features.sparseBinding == VK_TRUE) &&
+            ((queue_family_props[compute_queue_family_index].queueFlags & vk::QueueFlagBits::eSparseBinding) != vk::QueueFlags{}) &&
+            (getenv("BMOE_NO_SPARSE_KV") == nullptr);
         // Disable BDA on MoltenVK due to https://github.com/KhronosGroup/MoltenVK/issues/2876
         device->buffer_device_address = vk12_features.bufferDeviceAddress && device->driver_id != vk::DriverId::eMoltenvk;
         device->vulkan_memory_model = vk12_features.vulkanMemoryModel;
@@ -6359,13 +6428,26 @@ vk_device ggml_vk_get_device(size_t idx) {
                         device->properties.limits.maxComputeSharedMemorySize;
                 const char * enable_cm2_env = std::getenv("BMOE_ENABLE_CM2");
                 const uint32_t cm2_min_max_dim = (enable_cm2_env != nullptr && strcmp(enable_cm2_env, "0") != 0) ? 256u : 512u;
+                const bool apple_fa_cm2 = device->vendor_id == VK_VENDOR_ID_APPLE &&
+                    device->fp16 &&
+                    coopmat2_props.cooperativeMatrixWorkgroupScopeMaxWorkgroupSize >= 256 &&
+                    device->properties.limits.maxComputeWorkGroupInvocations >= 256 &&
+                    device->properties.limits.maxComputeWorkGroupSize[0] >= 256 &&
+                    uint64_t(coopmat2_props.cooperativeMatrixWorkgroupScopeReservedSharedMemory) + 16u * sizeof(ggml_fp16_t) <=
+                        device->properties.limits.maxComputeSharedMemorySize &&
+                    std::getenv("BMOE_NO_APPLE_FA_CM2") == nullptr;
                 if (found_fp16_128 && found_fp16_256 &&
                     found_fp32_128 && found_fp32_256 &&
-                    coopmat2_props.cooperativeMatrixFlexibleDimensionsMaxDimension >= cm2_min_max_dim) {
-                    device->coopmat2 = true;
-                    device->coopmat2_bf16_support = found_bf16_128 && found_bf16_256;
-                    device->coopmat2_decode_vector = coopmat2_decode_vector_support && coopmat2_decode_vector_features.cooperativeMatrixDecodeVector;
-                    device->coopmat2_reserved_shmem = coopmat2_props.cooperativeMatrixWorkgroupScopeReservedSharedMemory;
+                    coopmat2_props.cooperativeMatrixFlexibleDimensionsMaxDimension >= 256u) {
+                    if (coopmat2_props.cooperativeMatrixFlexibleDimensionsMaxDimension >= cm2_min_max_dim) {
+                        device->coopmat2 = true;
+                    }
+                    if (device->coopmat2 || apple_fa_cm2) {
+                        device->coopmat2_fa_support = true;
+                        device->coopmat2_bf16_support = found_bf16_128 && found_bf16_256;
+                        device->coopmat2_decode_vector = coopmat2_decode_vector_support && coopmat2_decode_vector_features.cooperativeMatrixDecodeVector;
+                        device->coopmat2_reserved_shmem = coopmat2_props.cooperativeMatrixWorkgroupScopeReservedSharedMemory;
+                    }
                 }
                 device->coopmat2_fp8_support = device->coopmat2_fp8_k != 0 && found_fp8_128 && device->coopmat2 &&
                     coopmat2_props.cooperativeMatrixWorkgroupScopeMaxWorkgroupSize >= GGML_VK_FP8_CM2_WG_SIZE &&
@@ -6720,14 +6802,34 @@ vk_device ggml_vk_get_device(size_t idx) {
         }
 
         device->fence = device->device.createFence({});
+        if (device->sparse_binding_support) {
+            device->sparse_fence = device->device.createFence({});
+        }
 
         ggml_vk_init_iq_grids(device);
 
         device->buffer_type = {
             /* .iface    = */ ggml_backend_vk_buffer_type_interface,
             /* .device   = */ ggml_backend_reg_dev_get(ggml_backend_vk_reg(), idx),
-            /* .context  = */ new ggml_backend_vk_buffer_type_context{ device->name, device, false },
+            /* .context  = */ new ggml_backend_vk_buffer_type_context{ device->name, device, false, false },
         };
+
+        if (device->sparse_binding_support) {
+            device->buffer_type_sparse = {
+                /* .iface    = */ {
+                    /* .get_name         = */ ggml_backend_vk_buffer_type_name,
+                    /* .alloc_buffer     = */ ggml_backend_vk_sparse_buffer_type_alloc_buffer,
+                    /* .alloc_buffer_n   = */ NULL,
+                    /* .get_alignment    = */ ggml_backend_vk_sparse_buffer_type_get_alignment,
+                    /* .get_max_size     = */ ggml_backend_vk_buffer_type_get_max_size,
+                    /* .get_alloc_size   = */ ggml_backend_vk_buffer_type_get_alloc_size,
+                    /* .get_alloc_size_n = */ NULL,
+                    /* .is_host          = */ NULL,
+                },
+                /* .device   = */ ggml_backend_reg_dev_get(ggml_backend_vk_reg(), idx),
+                /* .context  = */ new ggml_backend_vk_buffer_type_context{ device->name + "_Sparse", device, false, true },
+            };
+        }
 
         if (device->rp2_enabled) {
             device->buffer_type_rp2 = {
@@ -9806,6 +9908,46 @@ static void ggml_vk_top_k_rows(ggml_backend_vk_context * ctx, vk_context& subctx
     }
 }
 
+static bool ggml_vk_is_dflash2_conv(const ggml_tensor * op) {
+    const char * id = ggml_internal_op_id(op);
+    return id != nullptr && strcmp(id, "ggml_internal_dflash2_conv") == 0;
+}
+
+static void ggml_vk_dflash2_conv(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_tensor * dst) {
+    const ggml_tensor * hidden  = dst->src[0];
+    const ggml_tensor * dynamic = dst->src[1];
+    const ggml_tensor * base    = dst->src[2];
+    VK_LOG_DEBUG("ggml_vk_dflash2_conv(" << hidden << ", " << dynamic << ", " << base << ", " << dst << ")");
+
+    vk_pipeline pipeline = ctx->device->pipeline_dflash2_conv_f32;
+    GGML_ASSERT(pipeline != nullptr);
+
+    const uint32_t hidden_size = (uint32_t) hidden->ne[0];
+    const uint32_t n_tokens    = (uint32_t) hidden->ne[1];
+    const uint32_t kernel_size = (uint32_t) base->ne[1];
+    const uint32_t n_blocks    = (uint32_t) ggml_get_op_params_i32(dst, GGML_INTERNAL_OP_PARAMS + 0);
+    const uint32_t group_size  = (uint32_t) ggml_get_op_params_i32(dst, GGML_INTERNAL_OP_PARAMS + 1);
+    const uint32_t side        = (uint32_t) ggml_get_op_params_i32(dst, GGML_INTERNAL_OP_PARAMS + 2);
+    const uint32_t block_size  = n_tokens / n_blocks;
+    const uint32_t n_groups    = hidden_size / group_size;
+
+    ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
+
+    const vk_subbuffer h_buf = ggml_vk_tensor_subbuffer(ctx, hidden,  true);
+    const vk_subbuffer y_buf = ggml_vk_tensor_subbuffer(ctx, dynamic, true);
+    const vk_subbuffer b_buf = ggml_vk_tensor_subbuffer(ctx, base,    true);
+    const vk_subbuffer d_buf = ggml_vk_tensor_subbuffer(ctx, dst,     true);
+
+    vk_op_dflash2_conv_push_constants pc = {
+        hidden_size, n_tokens, block_size, n_blocks,
+        kernel_size, group_size, n_groups, side,
+        0, 0, 0, 0,
+    };
+    init_pushconst_tensor_offsets(ctx, pc, hidden, dynamic, base, nullptr, dst);
+
+    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { h_buf, y_buf, b_buf, d_buf }, pc, { hidden_size, block_size, n_blocks });
+}
+
 static bool ggml_vk_can_use_oversized_fp8_matmul(const vk_device & device, const ggml_tensor * dst) {
     return device->shader_64b_indexing && ggml_vk_get_fp8_quantization(device, dst).pipeline != nullptr;
 }
@@ -10407,7 +10549,7 @@ static bool ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& 
     // If src0 is BF16, try to use a BF16 x BF16 multiply
     ggml_type f16_type = src0->type == GGML_TYPE_BF16 ? GGML_TYPE_BF16 : GGML_TYPE_F16;
     // B must already be, or be convertible to, the matmul B type used by this path.
-    const bool y_decode_vector_supported = ctx->device->coopmat2_decode_vector &&
+    const bool y_decode_vector_supported = ctx->device->coopmat2 && ctx->device->coopmat2_decode_vector &&
                                            (f16_type != GGML_TYPE_BF16 || ctx->device->coopmat2_bf16_support) &&
                                            (src1->type == GGML_TYPE_F32 || src1->type == f16_type);
     // If B is copied to prealloc_y, we can choose a 4-element-aligned row stride.
@@ -11639,7 +11781,11 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     const uint32_t cm2_min_reuse = KV >= 8192 ? 4096 : 8192;
     // Query reuse must cover the conversion and synchronization cost.
     const bool cm2_dequant_kv = KV >= 4096 && neq1 >= cm2_min_queries && (uint64_t) neq1 * qk_ratio >= cm2_min_reuse;
-    const bool fa_cm2_ok = ctx->device->coopmat2 &&
+    static const bool apple_fa_cm2_quant_only = std::getenv("BMOE_APPLE_FA_CM2_QUANT_ONLY") != nullptr;
+    const bool fa_cm2_type_ok = ctx->device->coopmat2 ||
+                                (ctx->device->coopmat2_fa_support &&
+                                 (!apple_fa_cm2_quant_only || k_quant || v_quant));
+    const bool fa_cm2_ok = fa_cm2_type_ok &&
                            HSK <= ctx->device->coopmat2_max_dim && HSV <= ctx->device->coopmat2_max_dim &&
                            ((HSK + 15u) & ~15u) <= ctx->device->coopmat2_max_dim &&
                            ((HSV + 15u) & ~15u) <= ctx->device->coopmat2_max_dim;
@@ -17133,8 +17279,12 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
         break;
 
     case GGML_OP_CUSTOM:
-        GGML_ASSERT(ggml_vk_is_top_k_rows(node));
-        ggml_vk_top_k_rows(ctx, compute_ctx, node);
+        if (ggml_vk_is_dflash2_conv(node)) {
+            ggml_vk_dflash2_conv(ctx, compute_ctx, node);
+        } else {
+            GGML_ASSERT(ggml_vk_is_top_k_rows(node));
+            ggml_vk_top_k_rows(ctx, compute_ctx, node);
+        }
 
         break;
 
@@ -17601,6 +17751,14 @@ bool ggml_backend_vk_buffer_cpy_tensor_n(ggml_backend_buffer_t buffer, const ggm
 void ggml_backend_vk_buffer_clear(ggml_backend_buffer_t buffer, uint8_t value) {
     ggml_backend_vk_buffer_context * ctx = (ggml_backend_vk_buffer_context *)buffer->context;
 
+    if (ctx->dev_buffer && ctx->dev_buffer->is_sparse) {
+        if (value == 0) {
+            ggml_vk_buffer_sparse_uncommit_all(ctx->dev_buffer);
+            return;
+        }
+        GGML_ASSERT(ggml_vk_buffer_sparse_commit_range(ctx->dev_buffer, 0, buffer->size));
+    }
+
     // set all bytes of a u32 to the same 1 byte value
     uint32_t val32 = (uint32_t)value * 0x01010101;
     ggml_vk_buffer_memset(ctx->dev_buffer, 0, val32, buffer->size);
@@ -17653,6 +17811,50 @@ ggml_backend_buffer_type_t ggml_backend_vk_buffer_type(size_t dev_num) {
     vk_device dev = ggml_vk_get_device(dev_num);
 
     return &dev->buffer_type;
+}
+
+static ggml_backend_buffer_t ggml_backend_vk_sparse_buffer_type_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size) {
+    VK_LOG_MEMORY("ggml_backend_vk_sparse_buffer_type_alloc_buffer(" << size << ")");
+    ggml_backend_vk_buffer_type_context * ctx = (ggml_backend_vk_buffer_type_context *) buft->context;
+
+    vk_buffer dev_buffer = nullptr;
+    try {
+        dev_buffer = ggml_vk_create_buffer_sparse(ctx->device, size);
+    } catch (const vk::SystemError& e) {
+        return nullptr;
+    }
+
+    ggml_backend_vk_buffer_context * bufctx = new ggml_backend_vk_buffer_context(ctx->device, std::move(dev_buffer), ctx->name);
+    return ggml_backend_buffer_init(buft, ggml_backend_vk_buffer_interface, bufctx, size);
+}
+
+static size_t ggml_backend_vk_sparse_buffer_type_get_alignment(ggml_backend_buffer_type_t buft) {
+    ggml_backend_vk_buffer_type_context * ctx = (ggml_backend_vk_buffer_type_context *) buft->context;
+    // Align every tensor to 64 KiB so independent K/V tensors never share a sparse page.
+    return std::max<size_t>(65536u, ctx->device->properties.limits.minStorageBufferOffsetAlignment);
+}
+
+static ggml_backend_buffer_type_t ggml_backend_vk_device_get_sparse_buft(ggml_backend_dev_t dev) {
+    if (dev == nullptr || dev->context == nullptr) {
+        return nullptr;
+    }
+    ggml_backend_vk_device_context * ctx = (ggml_backend_vk_device_context *) dev->context;
+    vk_device device = ggml_vk_get_device(ctx->device);
+    if (!device || !device->sparse_binding_support) {
+        return nullptr;
+    }
+    return &device->buffer_type_sparse;
+}
+
+static bool ggml_backend_vk_buffer_sparse_commit_ranges(ggml_backend_buffer_t buffer, const size_t * offsets, const size_t * sizes, size_t n_ranges) {
+    if (buffer == nullptr || !ggml_backend_buffer_is_vk(buffer) || buffer->context == nullptr) {
+        return true;
+    }
+    ggml_backend_vk_buffer_context * buf_ctx = (ggml_backend_vk_buffer_context *) buffer->context;
+    if (!buf_ctx->dev_buffer || !buf_ctx->dev_buffer->is_sparse) {
+        return true;
+    }
+    return ggml_vk_buffer_sparse_commit_ranges(buf_ctx->dev_buffer, offsets, sizes, n_ranges);
 }
 
 // --- RP2_0 online-repacked PTQ1_0 buffer implementation ---
@@ -19701,13 +19903,22 @@ static bool ggml_vk_graph_reuse_enabled(ggml_backend_vk_context * ctx) {
 
 // Limits the cache when graphs keep appearing at new addresses. It must hold all graphs of one computation, or every lookup misses.
 // Each scheduler split is a graph, and with MoE experts on the CPU there is about one Vulkan split per layer.
-// On Apple/Borealis UMA each captured command pool allocates a ~4 MiB wired GEM command slab, so cap at 8
-// (covers single-split target + drafter graphs without burning 100s of MiB on 33-split 128K CPU-KV prefill).
+// On Apple/Borealis UMA command pools sub-allocate 16-64 KiB spans from shared 4 MiB device slabs,
+// so capping at 24 holds all 18 target + 4 drafter CPU-KV splits (9B 256K) with 100% replay hit rate
+// while still bounding command memory on larger split counts (override via BMOE_VK_MAX_CACHED_GRAPHS).
 static constexpr size_t VK_MAX_CACHED_GRAPHS = 256;
-static constexpr size_t VK_MAX_CACHED_GRAPHS_APPLE = 8;
+static constexpr size_t VK_MAX_CACHED_GRAPHS_APPLE = 24;
 
 static vk_cached_graph * ggml_vk_graph_get(ggml_backend_vk_context * ctx, const void * key) {
-    const size_t max_cached = ggml_vk_is_apple_gpu(ctx->device) ? VK_MAX_CACHED_GRAPHS_APPLE : VK_MAX_CACHED_GRAPHS;
+    static const size_t env_max_cached = []() -> size_t {
+        const char * e = std::getenv("BMOE_VK_MAX_CACHED_GRAPHS");
+        if (e == nullptr) return 0;
+        long v = strtol(e, nullptr, 10);
+        return v > 0 ? (size_t) v : 0;
+    }();
+    const size_t max_cached = env_max_cached
+        ? env_max_cached
+        : (ggml_vk_is_apple_gpu(ctx->device) ? VK_MAX_CACHED_GRAPHS_APPLE : VK_MAX_CACHED_GRAPHS);
     auto it = ctx->vk_graphs.find(key);
     if (it == ctx->vk_graphs.end()) {
         if (ctx->vk_graphs.size() >= max_cached) {
@@ -21524,7 +21735,7 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
                 }
                 uint32_t HSK = op->src[1]->ne[0];
                 uint32_t HSV = op->src[2]->ne[0];
-                bool coopmat2 = device->coopmat2 &&
+                bool coopmat2 = (device->coopmat2 || device->coopmat2_fa_support) &&
                                 HSK <= device->coopmat2_max_dim && HSV <= device->coopmat2_max_dim &&
                                 ((HSK + 15u) & ~15u) <= device->coopmat2_max_dim &&
                                 ((HSV + 15u) & ~15u) <= device->coopmat2_max_dim;
@@ -21936,6 +22147,48 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
             }
         case GGML_OP_CUSTOM:
             {
+                if (ggml_vk_is_dflash2_conv(op)) {
+                    if (device->pipeline_dflash2_conv_f32 == nullptr) {
+                        return false;
+                    }
+                    const ggml_tensor * hidden  = op->src[0];
+                    const ggml_tensor * dynamic = op->src[1];
+                    const ggml_tensor * base    = op->src[2];
+                    if (!hidden || !dynamic || !base) {
+                        return false;
+                    }
+                    if (hidden->type != GGML_TYPE_F32 || dynamic->type != GGML_TYPE_F32 ||
+                        base->type != GGML_TYPE_F32 || op->type != GGML_TYPE_F32) {
+                        return false;
+                    }
+                    if (!ggml_is_contiguous(hidden) || !ggml_is_contiguous(dynamic) ||
+                        !ggml_is_contiguous(base) || !ggml_is_contiguous(op)) {
+                        return false;
+                    }
+                    const int64_t hidden_size = hidden->ne[0];
+                    const int64_t n_tokens    = hidden->ne[1];
+                    const int64_t kernel_size = base->ne[1];
+                    const int32_t n_blocks    = ggml_get_op_params_i32(op, GGML_INTERNAL_OP_PARAMS + 0);
+                    const int32_t group_size  = ggml_get_op_params_i32(op, GGML_INTERNAL_OP_PARAMS + 1);
+                    const int32_t side        = ggml_get_op_params_i32(op, GGML_INTERNAL_OP_PARAMS + 2);
+                    if (hidden_size <= 0 || n_tokens <= 0 || kernel_size <= 0 ||
+                        n_blocks <= 0 || (n_tokens % n_blocks) != 0 ||
+                        group_size <= 0 || (hidden_size % group_size) != 0 ||
+                        (side != 0 && side != 1)) {
+                        return false;
+                    }
+                    const int64_t block_size = n_tokens / n_blocks;
+                    const int64_t n_groups   = hidden_size / group_size;
+                    if (base->ne[0] != hidden_size || base->ne[2] != 2 ||
+                        dynamic->ne[0] != 2 * kernel_size * n_groups || dynamic->ne[1] != n_tokens ||
+                        op->ne[0] != hidden_size || op->ne[1] != n_tokens) {
+                        return false;
+                    }
+                    const auto & max_wg = device->properties.limits.maxComputeWorkGroupCount;
+                    return CEIL_DIV(hidden_size, (int64_t) 64) <= max_wg[0] &&
+                           CEIL_DIV(block_size,  (int64_t) 4)  <= max_wg[1] &&
+                           n_blocks <= (int64_t) max_wg[2];
+                }
                 // Only the internal op ggml_internal_top_k_rows. Its builder checks the types, n_group and the grouped
                 // list size.
                 if (!ggml_vk_is_top_k_rows(op) || device->pipeline_top_k_rows[0] == nullptr) {
@@ -22297,6 +22550,12 @@ static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const
     if (strcmp(name, "ggml_backend_buffer_get_host_base") == 0) {
         return (void *) ggml_backend_vk_buffer_get_host_base;
     }
+    if (strcmp(name, "ggml_backend_vk_dev_get_sparse_buft") == 0) {
+        return (void *) ggml_backend_vk_device_get_sparse_buft;
+    }
+    if (strcmp(name, "ggml_backend_vk_buffer_sparse_commit_ranges") == 0) {
+        return (void *) ggml_backend_vk_buffer_sparse_commit_ranges;
+    }
     if (strcmp(name, "ggml_backend_fusion_get") == 0) {
         return (void *) ggml_backend_vk_fusion_get;
     }
@@ -22546,6 +22805,9 @@ vk_device_struct::~vk_device_struct() {
     VK_LOG_DEBUG("destroy device " << name);
 
     device.destroyFence(fence);
+    if (sparse_fence) {
+        device.destroyFence(sparse_fence);
+    }
 
     ggml_vk_destroy_buffer(sync_staging);
     ggml_vk_destroy_buffer(iq_grid_buf);

@@ -352,6 +352,22 @@ struct vk_op_top_k_rows_push_constants {
     uint32_t d_offset;
 };
 
+struct vk_op_dflash2_conv_push_constants {
+    uint32_t hidden_size;
+    uint32_t n_tokens;
+    uint32_t block_size;
+    uint32_t n_blocks;
+    uint32_t kernel_size;
+    uint32_t group_size;
+    uint32_t n_groups;
+    uint32_t side;
+    uint32_t h_offset;
+    uint32_t y_offset;
+    uint32_t b_offset;
+    uint32_t d_offset;
+};
+static_assert(sizeof(vk_op_dflash2_conv_push_constants) <= 128);
+
 struct vk_op_count_experts_push_constants {
     uint32_t ne00;
     uint32_t ne01;
@@ -1185,6 +1201,14 @@ template <> inline void init_pushconst_tensor_offsets(ggml_backend_vk_context * 
     p.b_offset = src2 ? get_misalign_bytes(ctx, src2) / ggml_type_size(src2->type) : 0;
     p.e_offset = src3 ? get_misalign_bytes(ctx, src3) / ggml_type_size(src3->type) : 0;
     p.d_offset = get_misalign_bytes(ctx, dst) / ggml_type_size(dst->type);
+}
+
+template <> inline void init_pushconst_tensor_offsets(ggml_backend_vk_context * ctx, vk_op_dflash2_conv_push_constants &p, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * src2, const ggml_tensor * src3, ggml_tensor * dst) {
+    p.h_offset = get_misalign_bytes(ctx, src0) / ggml_type_size(src0->type);
+    p.y_offset = get_misalign_bytes(ctx, src1) / ggml_type_size(src1->type);
+    p.b_offset = get_misalign_bytes(ctx, src2) / ggml_type_size(src2->type);
+    p.d_offset = get_misalign_bytes(ctx, dst)  / ggml_type_size(dst->type);
+    GGML_UNUSED(src3);
 }
 
 template <typename T> size_t push_constant_size(const T &t) {

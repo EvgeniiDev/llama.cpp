@@ -1,0 +1,107 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : require
+
+// Fused DFlash2 gated depthwise causal block-local convolution:
+//   hidden  [hidden_size, n_tokens]                   (F32, contiguous)
+//   dynamic [2 * kernel_size * n_groups, n_tokens]    (F32, contiguous)
+//   base    [hidden_size, kernel_size, 2]             (F32, contiguous)
+//   dst     [hidden_size, n_tokens]                   (F32, contiguous)
+//
+// For token t = b * block_size + p (0 <= p < block_size, 0 <= b < n_blocks)
+// and channel c (0 <= c < hidden_size, group g = c / group_size):
+//   n_taps = min(kernel_size, block_size)
+//   dst[c, t] = sum_{tap=0}^{min(p, n_taps - 1)}
+//       (base[c, tap, side] + dynamic[g, tap, side, t]) * hidden[c, t - tap]
+
+layout(constant_id = 0) const uint BLOCK_X = 64;
+layout(constant_id = 1) const uint TILE_P  = 4;
+
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform PushConstants {
+    uint hidden_size;
+    uint n_tokens;
+    uint block_size;
+    uint n_blocks;
+    uint kernel_size;
+    uint group_size;
+    uint n_groups;
+    uint side;
+    uint h_offset;
+    uint y_offset;
+    uint b_offset;
+    uint d_offset;
+};
+
+layout(binding = 0, std430) readonly  buffer Hidden  { float data_h[]; };
+layout(binding = 1, std430) readonly  buffer Dynamic { float data_y[]; };
+layout(binding = 2, std430) readonly  buffer Base    { float data_b[]; };
+layout(binding = 3, std430) writeonly buffer Dst     { float data_d[]; };
+
+void main() {
+    const uint c  = gl_WorkGroupID.x * BLOCK_X + gl_LocalInvocationID.x;
+    const uint p0 = gl_WorkGroupID.y * TILE_P;
+    const uint b  = gl_WorkGroupID.z;
+
+    if (c >= hidden_size || p0 >= block_size || b >= n_blocks) {
+        return;
+    }
+
+    const uint g          = c / group_size;
+    const uint dyn_side   = kernel_size * n_groups;   // elements per side per token
+    const uint dyn_tok    = 2u * dyn_side;            // elements per token in dynamic
+    const uint side_y_off = y_offset + side * dyn_side + g;
+    const uint side_b_off = b_offset + side * kernel_size * hidden_size + c;
+    const uint blk_t0     = b * block_size;
+
+    if (kernel_size == 2u) {
+        // Fast path for DFlash2 kernel_size == 2: load base taps once per TILE_P tokens
+        // and carry hidden[c, t - 1] in a register across the tile.
+        const float wb0 = data_b[side_b_off];
+        const float wb1 = data_b[side_b_off + hidden_size];
+
+        const uint t0 = blk_t0 + p0;
+        float h_prev = (p0 > 0u) ? data_h[h_offset + (t0 - 1u) * hidden_size + c] : 0.0f;
+
+        [[unroll]]
+        for (uint i = 0u; i < TILE_P; ++i) {
+            const uint p = p0 + i;
+            if (p >= block_size) {
+                break;
+            }
+            const uint  t     = t0 + i;
+            const uint  y_idx = side_y_off + t * dyn_tok;
+            const float h_cur = data_h[h_offset + t * hidden_size + c];
+
+            float sum = (wb0 + data_y[y_idx]) * h_cur;
+            if (p > 0u) {
+                sum = fma(wb1 + data_y[y_idx + n_groups], h_prev, sum);
+            }
+            data_d[d_offset + t * hidden_size + c] = sum;
+            h_prev = h_cur;
+        }
+        return;
+    }
+
+    // General path for arbitrary kernel_size >= 1
+    const uint n_taps = min(kernel_size, block_size);
+    for (uint i = 0u; i < TILE_P; ++i) {
+        const uint p = p0 + i;
+        if (p >= block_size) {
+            break;
+        }
+        const uint t       = blk_t0 + p;
+        const uint y_idx   = side_y_off + t * dyn_tok;
+        const uint max_tap = min(p + 1u, n_taps);
+
+        float sum = 0.0f;
+        for (uint tap = 0u; tap < max_tap; ++tap) {
+            const float wb = data_b[side_b_off + tap * hidden_size];
+            const float wy = data_y[y_idx + tap * n_groups];
+            const float hv = data_h[h_offset + (t - tap) * hidden_size + c];
+            sum = fma(wb + wy, hv, sum);
+        }
+        data_d[d_offset + t * hidden_size + c] = sum;
+    }
+}

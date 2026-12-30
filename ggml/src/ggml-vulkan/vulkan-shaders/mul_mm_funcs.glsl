@@ -607,15 +607,20 @@ void load_a_to_shmem(const uint pos_a, const uint row, const uint col, const uin
         const float m = -loadd.y * mbyte;
 
 #ifdef FLOAT16
-        const uint q32_0 = a_q4_k_p32.data[ib].qs[qs_word    ] >> (b * 4);
-        const uint q32_1 = a_q4_k_p32.data[ib].qs[qs_word + 1] >> (b * 4);
-        const f16vec2 bias = f16vec2(-1024.0);
-        const f16vec2 d16 = f16vec2(d);
-        const f16vec2 m16 = f16vec2(m);
-        const f16vec2 v02 = fma(d16, f16vec2(unpackHalf2x16((q32_0 & 0x000F000Fu) | 0x64006400u)) + bias, m16);
-        const f16vec2 v13 = fma(d16, f16vec2(unpackHalf2x16(((q32_0 >> 8u) & 0x000F000Fu) | 0x64006400u)) + bias, m16);
-        const f16vec2 v46 = fma(d16, f16vec2(unpackHalf2x16((q32_1 & 0x000F000Fu) | 0x64006400u)) + bias, m16);
-        const f16vec2 v57 = fma(d16, f16vec2(unpackHalf2x16(((q32_1 >> 8u) & 0x000F000Fu) | 0x64006400u)) + bias, m16);
+        // Pack 4-bit q in [0,15] into FP16 bits [9:6] with exponent 0x4C00 (16.0 + q),
+        // folding -16*d into m16 in FP32 to drop 8 FP16 bias-add ops/octet while keeping
+        // full ~11-bit subblock precision (unlike folding -1024*d which cancels m in FP16).
+        const uint qs0 = a_q4_k_p32.data[ib].qs[qs_word    ];
+        const uint qs1 = a_q4_k_p32.data[ib].qs[qs_word + 1];
+        const uint sh_lo = 6u - b * 4u;
+        const uint sh_hi = 2u + b * 4u;
+        const float16_t d_s = float16_t(d);
+        const f16vec2 d16 = f16vec2(d_s);
+        const f16vec2 m16 = f16vec2(fma(float(d_s), -16.0f, m));
+        const f16vec2 v02 = fma(d16, f16vec2(unpackHalf2x16(((qs0 << sh_lo) & 0x03C003C0u) | 0x4C004C00u)), m16);
+        const f16vec2 v13 = fma(d16, f16vec2(unpackHalf2x16(((qs0 >> sh_hi) & 0x03C003C0u) | 0x4C004C00u)), m16);
+        const f16vec2 v46 = fma(d16, f16vec2(unpackHalf2x16(((qs1 << sh_lo) & 0x03C003C0u) | 0x4C004C00u)), m16);
+        const f16vec2 v57 = fma(d16, f16vec2(unpackHalf2x16(((qs1 >> sh_hi) & 0x03C003C0u) | 0x4C004C00u)), m16);
         store_a(col, k_pair,     f16vec2(v02.x, v13.x));
         store_a(col, k_pair + 1, f16vec2(v02.y, v13.y));
         store_a(col, k_pair + 2, f16vec2(v46.x, v57.x));
@@ -667,13 +672,14 @@ void load_a_to_shmem(const uint pos_a, const uint row, const uint col, const uin
                            (((a_q5_k_p32.data[ib].qh[qh_word    ] >> is) & 0x01010101u) << 4u);
         const uint q32_1 = ((a_q5_k_p32.data[ib].qs[qs_word + 1] >> (b * 4)) & 0x0F0F0F0Fu) |
                            (((a_q5_k_p32.data[ib].qh[qh_word + 1] >> is) & 0x01010101u) << 4u);
-        const f16vec2 bias = f16vec2(-1024.0);
-        const f16vec2 d16 = f16vec2(d);
-        const f16vec2 m16 = f16vec2(m);
-        const f16vec2 v02 = fma(d16, f16vec2(unpackHalf2x16((q32_0 & 0x001F001Fu) | 0x64006400u)) + bias, m16);
-        const f16vec2 v13 = fma(d16, f16vec2(unpackHalf2x16(((q32_0 >> 8u) & 0x001F001Fu) | 0x64006400u)) + bias, m16);
-        const f16vec2 v46 = fma(d16, f16vec2(unpackHalf2x16((q32_1 & 0x001F001Fu) | 0x64006400u)) + bias, m16);
-        const f16vec2 v57 = fma(d16, f16vec2(unpackHalf2x16(((q32_1 >> 8u) & 0x001F001Fu) | 0x64006400u)) + bias, m16);
+        // Pack 5-bit q in [0,31] into FP16 bits [9:5] with exponent 0x5000 (32.0 + q) and fold -32*d into m16.
+        const float16_t d_s = float16_t(d);
+        const f16vec2 d16 = f16vec2(d_s);
+        const f16vec2 m16 = f16vec2(fma(float(d_s), -32.0f, m));
+        const f16vec2 v02 = fma(d16, f16vec2(unpackHalf2x16(((q32_0 << 5u) & 0x03E003E0u) | 0x50005000u)), m16);
+        const f16vec2 v13 = fma(d16, f16vec2(unpackHalf2x16(((q32_0 >> 3u) & 0x03E003E0u) | 0x50005000u)), m16);
+        const f16vec2 v46 = fma(d16, f16vec2(unpackHalf2x16(((q32_1 << 5u) & 0x03E003E0u) | 0x50005000u)), m16);
+        const f16vec2 v57 = fma(d16, f16vec2(unpackHalf2x16(((q32_1 >> 3u) & 0x03E003E0u) | 0x50005000u)), m16);
         store_a(col, k_pair,     f16vec2(v02.x, v13.x));
         store_a(col, k_pair + 1, f16vec2(v02.y, v13.y));
         store_a(col, k_pair + 2, f16vec2(v46.x, v57.x));
@@ -710,14 +716,17 @@ void load_a_to_shmem(const uint pos_a, const uint row, const uint col, const uin
         const float dscale = float(a_q6_k.data[ib].d) * float(a_q6_k.data[ib].scales[is]);
 
 #ifdef FLOAT16
-        const f16vec2 dsc16 = f16vec2(dscale);
-        const f16vec2 bias = f16vec2(-1056.0);
+        // Pack 6-bit q in [0,63] into FP16 bits [9:4] with exponent 0x5400 (64.0 + q),
+        // computing (q - 32)*dsc = fma(64.0 + q, dsc, -96.0*dsc) with 0 bias-add ops.
+        const float16_t dsc_s = float16_t(dscale);
+        const f16vec2 dsc16 = f16vec2(dsc_s);
+        const f16vec2 m16   = f16vec2(float(dsc_s) * -96.0f);
         [[unroll]] for (uint kk = 0; kk < 4; ++kk) {
             const uint ql = (uint(a_q6_k_p16.data[ib].ql[qsi + kk]) >> b) & 0x0F0Fu;
             const uint qh = (uint(a_q6_k_p16.data[ib].qh[qhi + kk]) >> qhshift) & 0x0303u;
             const uint q16 = ql | (qh << 4u);
-            const uint packed = (q16 & 0x3Fu) | ((q16 & 0x3F00u) << 8u) | 0x64006400u;
-            store_a(col, k_pair + kk, (f16vec2(unpackHalf2x16(packed)) + bias) * dsc16);
+            const uint packed = ((q16 & 0x3Fu) << 4u) | ((q16 & 0x3F00u) << 12u) | 0x54005400u;
+            store_a(col, k_pair + kk, fma(f16vec2(unpackHalf2x16(packed)), dsc16, m16));
         }
 #else
         [[unroll]] for (uint kk = 0; kk < 4; ++kk) {

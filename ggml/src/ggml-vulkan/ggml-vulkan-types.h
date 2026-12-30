@@ -345,6 +345,7 @@ struct ggml_backend_vk_buffer_type_context {
     std::string name;
     vk_device device;
     bool is_rp2 = false;
+    bool is_sparse = false;
 };
 
 struct vk_command_buffer {
@@ -871,7 +872,8 @@ struct vk_device_struct {
     uint32_t coopmat2_fp8_k {};
     bool coopmat2_gdn_support {};
     bool coopmat2_ssm_support {};
-    bool coopmat2_decode_vector;
+    bool coopmat2_fa_support {};
+    bool coopmat2_decode_vector {};
     uint32_t coopmat2_reserved_shmem {};
     uint32_t coopmat2_max_dim {};
 
@@ -1092,6 +1094,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_top_k_mask_f16;
     vk_pipeline pipeline_top_k_mask_f32;
     vk_pipeline pipeline_top_k_rows[3]; // I32 list, F16 mask, F32 mask
+    vk_pipeline pipeline_dflash2_conv_f32;
     std::map<vk_solve_tri_pipeline_state, vk_pipeline> pipeline_solve_tri_f32;
     vk_pipeline pipeline_im2col_f32, pipeline_im2col_f32_f16;
     vk_pipeline pipeline_im2col_3d_f32, pipeline_im2col_3d_f32_f16;
@@ -1167,11 +1170,14 @@ struct vk_device_struct {
     size_t generated_pipeline_count {};
 
     vk::Fence fence;
+    vk::Fence sparse_fence;
     vk_buffer sync_staging;
 
     vk_buffer iq_grid_buf;
 
     ggml_backend_buffer_type buffer_type;
+    bool sparse_binding_support {};
+    ggml_backend_buffer_type buffer_type_sparse {};
     bool rp2_enabled {};
     bool ptq1_igemm_enabled {};
     ggml_backend_buffer_type buffer_type_rp2 {};
@@ -1217,9 +1223,18 @@ struct vk_buffer_struct {
     vk::Buffer buffer = VK_NULL_HANDLE;
     vk::DeviceMemory device_memory = VK_NULL_HANDLE;
     vk::MemoryPropertyFlags memory_property_flags;
-    void * ptr;
+    void * ptr = nullptr;
     size_t size = 0;
     vk::DeviceAddress bda_addr {};
+
+    // Demand-paged sparse buffer state (VK_BUFFER_CREATE_SPARSE_BINDING_BIT)
+    bool is_sparse = false;
+    uint32_t sparse_memory_type_idx = UINT32_MAX;
+    size_t sparse_chunk_size = 0;
+    size_t sparse_aligned_size = 0;
+    size_t sparse_committed_bytes = 0;
+    mutable std::mutex sparse_mutex;
+    std::vector<vk::DeviceMemory> sparse_chunks;
 
     vk_device device;
 
@@ -1231,8 +1246,18 @@ struct vk_buffer_struct {
 
         // bump before destroying, so a thread that sees the buffer gone also sees the new count
         device->buffer_destroy_count.fetch_add(1, std::memory_order_release);
-        device->device.freeMemory(device_memory);
-        device->device.destroyBuffer(buffer);
+        if (is_sparse) {
+            device->device.destroyBuffer(buffer);
+            for (auto & mem : sparse_chunks) {
+                if (mem) {
+                    device->device.freeMemory(mem);
+                }
+            }
+            sparse_chunks.clear();
+        } else {
+            device->device.freeMemory(device_memory);
+            device->device.destroyBuffer(buffer);
+        }
     }
 };
 

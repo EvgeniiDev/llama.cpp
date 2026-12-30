@@ -344,6 +344,13 @@ private:
     // ggml contexts for the KV cache along with the allocated backend buffers:
     llama_memory_bufs ctxs_bufs;
 
+    // Optional demand-paged Vulkan sparse GPU KV backing (0 B initial RAM, 0 host copies)
+    using sparse_commit_fn_t = bool (*)(ggml_backend_buffer_t, const size_t *, const size_t *, size_t);
+    bool use_sparse_gpu = false;
+    sparse_commit_fn_t sparse_commit_fn = nullptr;
+    mutable std::vector<uint32_t> sparse_committed_cells;
+    void ensure_sparse_committed(uint32_t strm, uint32_t min_cells) const;
+
     // the current index from where we start searching for a free slot in the ring buffer of KV cells (see find_slot())
     // note: this is not part of the KV state and it's only used to speed-up the find_slot() method
     std::vector<uint32_t> v_heads;

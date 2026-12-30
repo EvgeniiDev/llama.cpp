@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cassert>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <map>
@@ -99,23 +100,102 @@ llama_kv_cache::llama_kv_cache(
         }
     }
 
-    // Keep large attention KV caches in demand-paged CPU RAM while GDN recurrent states
-    // and all weights stay on GPU — enables 128K context on 16 GiB UMA devices without
-    // exhausting DRM GEM wired memory. BMOE_KV_CPU=1 forces on, =0 disables auto (>= 64K).
+    const uint32_t n_layer = hparams.n_layer_all;
+    const bool is_mla = hparams.is_mla();
+
+    // Prefer demand-paged Vulkan sparse GPU KV cache (0 B initial RAM, 0 host copies, 1 graph split)
+    // for large non-transposed KV caches when supported by the device. Fall back to demand-paged
+    // CPU RAM (BMOE_KV_CPU=auto, >= 1024 MiB) otherwise, or when BMOE_KV_CPU=1 is forced.
+    std::unordered_map<ggml_backend_dev_t, ggml_backend_buffer_type_t> sparse_buft_map;
     if (offload && !other) {
         const char * env_kv_cpu = std::getenv("BMOE_KV_CPU");
         const bool force_on  = env_kv_cpu && env_kv_cpu[0] &&
             (std::strcmp(env_kv_cpu, "1") == 0 || std::strcmp(env_kv_cpu, "true") == 0 || std::strcmp(env_kv_cpu, "on") == 0);
         const bool force_off = env_kv_cpu && env_kv_cpu[0] &&
             (std::strcmp(env_kv_cpu, "0") == 0 || std::strcmp(env_kv_cpu, "false") == 0 || std::strcmp(env_kv_cpu, "off") == 0);
-        if (force_on || (!force_off && kv_size >= 65536u)) {
-            LLAMA_LOG_INFO("%s: placing KV cache (kv_size=%u) in demand-paged CPU RAM (BMOE_KV_CPU=%s)\n",
-                    __func__, kv_size, force_on ? "1" : "auto");
-            offload = false;
+
+        size_t total_kv_bytes = 0;
+        uint32_t n_kv_layers = 0;
+        for (uint32_t il = 0; il < n_layer; il++) {
+            if (!hparams.has_kv(il)) {
+                continue;
+            }
+            if (filter && !filter(il)) {
+                continue;
+            }
+            const uint32_t n_embd_k_gqa =            hparams.n_embd_k_gqa(il);
+            const uint32_t n_embd_v_gqa = !v_trans ? hparams.n_embd_v_gqa(il) : hparams.n_embd_v_gqa_max();
+            total_kv_bytes += ggml_row_size(type_k, n_embd_k_gqa) * (size_t) kv_size * (size_t) n_stream;
+            if (!is_mla) {
+                total_kv_bytes += ggml_row_size(type_v, n_embd_v_gqa) * (size_t) kv_size * (size_t) n_stream;
+            }
+            n_kv_layers++;
+        }
+
+        size_t sparse_min_bytes = (size_t) 64u << 20; // 64 MiB default (covers 288 MiB DFlash2 & 2304 MiB target)
+        if (const char * env_smin = std::getenv("BMOE_SPARSE_KV_MIN_MB"); env_smin && env_smin[0]) {
+            char * end = nullptr;
+            const unsigned long long mb = std::strtoull(env_smin, &end, 10);
+            if (end != env_smin && mb > 0) {
+                sparse_min_bytes = (size_t) mb << 20;
+            }
+        }
+
+        const bool no_sparse_env = (std::getenv("BMOE_NO_SPARSE_KV") != nullptr);
+        if (!force_on && !no_sparse_env && !v_trans && total_kv_bytes >= sparse_min_bytes) {
+            using get_sparse_buft_fn_t = ggml_backend_buffer_type_t (*)(ggml_backend_dev_t);
+            bool all_layers_sparse = (n_kv_layers > 0);
+            sparse_commit_fn_t commit_fn = nullptr;
+            for (uint32_t il = 0; il < n_layer; il++) {
+                if (!hparams.has_kv(il) || (filter && !filter(il))) {
+                    continue;
+                }
+                auto * dev = model.dev_layer(il);
+                if (!dev) {
+                    all_layers_sparse = false;
+                    break;
+                }
+                if (sparse_buft_map.find(dev) == sparse_buft_map.end()) {
+                    auto * reg = ggml_backend_dev_backend_reg(dev);
+                    auto get_sbuft = reg ? (get_sparse_buft_fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_vk_dev_get_sparse_buft") : nullptr;
+                    auto cfn       = reg ? (sparse_commit_fn_t)   ggml_backend_reg_get_proc_address(reg, "ggml_backend_vk_buffer_sparse_commit_ranges") : nullptr;
+                    ggml_backend_buffer_type_t sbuft = get_sbuft ? get_sbuft(dev) : nullptr;
+                    if (!sbuft || !cfn) {
+                        all_layers_sparse = false;
+                        break;
+                    }
+                    sparse_buft_map[dev] = sbuft;
+                    commit_fn = cfn;
+                }
+            }
+            if (all_layers_sparse && commit_fn) {
+                use_sparse_gpu = true;
+                sparse_commit_fn = commit_fn;
+                sparse_committed_cells.assign(n_stream, 0u);
+                LLAMA_LOG_INFO("%s: placing KV cache (%.2f MiB virtual, kv_size=%u, %u layers) in demand-paged sparse GPU memory (0 B initial RAM)\n",
+                        __func__, (double) total_kv_bytes / (1024.0 * 1024.0), kv_size, n_kv_layers);
+            } else {
+                sparse_buft_map.clear();
+            }
+        }
+
+        if (!use_sparse_gpu) {
+            size_t auto_threshold_bytes = (size_t) 1024u << 20; // 1024 MiB
+            if (const char * env_mb = std::getenv("BMOE_KV_CPU_MB"); env_mb && env_mb[0]) {
+                char * end = nullptr;
+                const unsigned long long mb = std::strtoull(env_mb, &end, 10);
+                if (end != env_mb && mb > 0) {
+                    auto_threshold_bytes = (size_t) mb << 20;
+                }
+            }
+
+            if (force_on || (!force_off && total_kv_bytes >= auto_threshold_bytes)) {
+                LLAMA_LOG_INFO("%s: placing KV cache (%.2f MiB, kv_size=%u, %u layers) in demand-paged CPU RAM (BMOE_KV_CPU=%s)\n",
+                        __func__, (double) total_kv_bytes / (1024.0 * 1024.0), kv_size, n_kv_layers, force_on ? "1" : "auto");
+                offload = false;
+            }
         }
     }
-
-    const uint32_t n_layer = hparams.n_layer_all;
 
     // define a comparator for the buft -> ctx map to ensure that the order is well-defined:
     struct ggml_backend_buft_comparator {
@@ -176,8 +256,6 @@ llama_kv_cache::llama_kv_cache(
                 __func__, hparams.n_embd_v_gqa_max());
     }
 
-    const bool is_mla = hparams.is_mla();
-
     for (uint32_t il = 0; il < n_layer; il++) {
         if (!hparams.has_kv(il)) {
             LLAMA_LOG_DEBUG("%s: layer %3d: does not have KV cache\n", __func__, il);
@@ -231,7 +309,10 @@ llama_kv_cache::llama_kv_cache(
 
         if (offload) {
             auto * dev = model.dev_layer(il);
-            buft = ggml_backend_dev_buffer_type(dev);
+            auto it_sparse = sparse_buft_map.find(dev);
+            buft = (use_sparse_gpu && it_sparse != sparse_buft_map.end())
+                ? it_sparse->second
+                : ggml_backend_dev_buffer_type(dev);
 
             dev_name = ggml_backend_dev_name(dev);
         }
@@ -442,6 +523,52 @@ void llama_kv_cache::init_rotation(const char * name_tag) {
     }
 }
 
+void llama_kv_cache::ensure_sparse_committed(uint32_t strm, uint32_t min_cells) const {
+    if (!use_sparse_gpu || !sparse_commit_fn || layers.empty() || strm >= sparse_committed_cells.size()) {
+        return;
+    }
+
+    const uint32_t kv_size = get_size();
+    if (kv_size == 0 || min_cells == 0) {
+        return;
+    }
+
+    // Pad by 512 cells (covers get_n_kv() n_pad=256 and FA Bc<=128 tile rounding) and round up
+    // to 4096-cell granularity (~2.25 MiB/tensor, inside a single 4 MiB sparse chunk) so the
+    // hot decode path returns in O(1) without touching Vulkan mutexes on every token.
+    const uint32_t target = std::min<uint32_t>(kv_size, ((min_cells + 512u + 4095u) & ~4095u));
+    if (target <= sparse_committed_cells[strm]) {
+        return;
+    }
+
+    std::unordered_map<ggml_backend_buffer_t, std::pair<std::vector<size_t>, std::vector<size_t>>> by_buf;
+    auto add_tensor_range = [&](const ggml_tensor * t) {
+        if (!t || !t->buffer || !t->data || ggml_backend_buffer_get_size(t->buffer) == 0) {
+            return;
+        }
+        const uint8_t * base = (const uint8_t *) ggml_backend_buffer_get_base(t->buffer);
+        const size_t base_off   = (const uint8_t *) t->data - base;
+        const size_t stream_off = base_off + (size_t) strm * t->nb[2];
+        const size_t bytes      = (size_t) target * t->nb[1];
+        auto & entry = by_buf[t->buffer];
+        entry.first.push_back(stream_off);
+        entry.second.push_back(bytes);
+    };
+
+    for (const auto & layer : layers) {
+        add_tensor_range(layer.k);
+        add_tensor_range(layer.v);
+    }
+
+    for (auto & [buf, lists] : by_buf) {
+        if (!sparse_commit_fn(buf, lists.first.data(), lists.second.data(), lists.first.size())) {
+            throw std::runtime_error("failed to commit sparse GPU KV cache pages");
+        }
+    }
+
+    sparse_committed_cells[strm] = target;
+}
+
 void llama_kv_cache::clear(bool data) {
     for (uint32_t s = 0; s < n_stream; ++s) {
         v_cells[s].reset();
@@ -454,6 +581,9 @@ void llama_kv_cache::clear(bool data) {
     if (data) {
         for (auto & [_, buf] : ctxs_bufs) {
             llama_memory_buffer_clear_zero(buf.get());
+        }
+        if (use_sparse_gpu) {
+            std::fill(sparse_committed_cells.begin(), sparse_committed_cells.end(), 0u);
         }
     }
 }
@@ -509,6 +639,26 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
             if (new_head != cells.size() && new_head < head) {
                 head = new_head;
             }
+        }
+    }
+
+    if (use_sparse_gpu) {
+        bool all_empty = true;
+        bool any_committed = false;
+        for (uint32_t s = 0; s < n_stream; ++s) {
+            if (v_cells[s].get_used() > 0) {
+                all_empty = false;
+                break;
+            }
+            if (s < sparse_committed_cells.size() && sparse_committed_cells[s] > 0) {
+                any_committed = true;
+            }
+        }
+        if (all_empty && any_committed) {
+            for (auto & [_, buf] : ctxs_bufs) {
+                llama_memory_buffer_clear_zero(buf.get());
+            }
+            std::fill(sparse_committed_cells.begin(), sparse_committed_cells.end(), 0u);
         }
     }
 
@@ -930,6 +1080,15 @@ bool llama_kv_cache::update(llama_context * lctx, bool do_shift, const stream_co
             GGML_ABORT("The current KV cache / model configuration does not support K-shift");
         }
 
+        if (use_sparse_gpu) {
+            for (uint32_t s = 0; s < n_stream; ++s) {
+                const uint32_t used = v_cells[s].used_max_p1();
+                if (used > 0) {
+                    ensure_sparse_committed(s, used);
+                }
+            }
+        }
+
         LLAMA_LOG_DEBUG("%s: applying K-shift\n", __func__);
 
         // apply K-shift if needed
@@ -1248,6 +1407,17 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch & 
                 cells.seq_add(idx, ubatch.seq_id[i][s]);
             }
         }
+    }
+
+    for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
+        const uint32_t strm = sinfo.strm[s];
+        uint32_t max_cell_p1 = v_cells[strm].used_max_p1();
+        for (uint32_t ii = 0; ii < sinfo.size(); ++ii) {
+            if (sinfo.idxs[s][ii] + 1u > max_cell_p1) {
+                max_cell_p1 = sinfo.idxs[s][ii] + 1u;
+            }
+        }
+        ensure_sparse_committed(strm, max_cell_p1);
     }
 
     // note: we want to preserve the invariant that all positions between [pos_min, pos_max] for each sequence
@@ -1743,11 +1913,18 @@ void llama_kv_cache::set_input_k_idxs(ggml_tensor * dst, const llama_ubatch * ub
     int64_t * data = (int64_t *) dst->data;
 
     for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
-        const int64_t offs = sinfo.strm[s]*get_size();
+        const uint32_t strm = sinfo.strm[s];
+        const int64_t offs = strm*get_size();
+        uint32_t max_cell_p1 = v_cells[strm].used_max_p1();
 
         for (uint32_t i = 0; i < sinfo.size(); ++i) {
-            data[s*sinfo.size() + i] = offs + sinfo.idxs[s][i];
+            const uint32_t idx = sinfo.idxs[s][i];
+            data[s*sinfo.size() + i] = offs + idx;
+            if (idx + 1u > max_cell_p1) {
+                max_cell_p1 = idx + 1u;
+            }
         }
+        ensure_sparse_committed(strm, max_cell_p1);
     }
 }
 
@@ -3068,6 +3245,14 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
     if (n_rot_v_ref != n_rot_v) {
         LLAMA_LOG_ERROR("%s: incompatible value rotation (%u instead of %u)\n", __func__, n_rot_v_ref, n_rot_v);
         return false;
+    }
+
+    if (use_sparse_gpu && !runs.empty()) {
+        uint32_t max_to = 0;
+        for (const auto & r : runs) {
+            max_to = std::max(max_to, r.to);
+        }
+        ensure_sparse_committed(strm, max_to);
     }
 
     // For each layer, read the keys for each cell, one row is one cell, read as one contiguous block

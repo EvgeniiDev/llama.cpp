@@ -2955,7 +2955,18 @@ ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM
                 nbytes = ggml_row_size(ttype, tne[0]) * (size_t) tne[1] * (size_t) tne[2] * (size_t) tne[3];
             }
         }
-        if (nbytes > 0 && nbytes <= (512ull << 20)) {
+        static const uint64_t max_tok_embd_bytes = []() -> uint64_t {
+            const char * env = std::getenv("BMOE_GPU_TOK_EMBD_MAX_MB");
+            if (env && env[0]) {
+                char * end = nullptr;
+                const unsigned long long mb = std::strtoull(env, &end, 10);
+                if (end != env && *end == '\0' && mb > 0 && mb <= 4096) {
+                    return mb << 20;
+                }
+            }
+            return 768ull << 20;
+        }();
+        if (nbytes > 0 && nbytes <= max_tok_embd_bytes) {
             buft_list_input = pimpl->dev_output.buft_list;
         }
     }

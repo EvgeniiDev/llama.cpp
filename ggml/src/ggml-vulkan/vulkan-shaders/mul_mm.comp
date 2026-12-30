@@ -420,7 +420,9 @@ void main() {
         #endif
         [[unroll]] for (uint l = 0; l < BN; l += loadstride_b) {
 #if !defined(MUL_MAT_ID)
-            load_b_to_shmem(pos_b, loadr_b, loadc_b + l, ic * BN + loadc_b + l, block, end_k);
+            if (loadstride_b <= BN || loadc_b + l < BN) {
+                load_b_to_shmem(pos_b, loadr_b, loadc_b + l, ic * BN + loadc_b + l, block, end_k);
+            }
 #else
             if (loadc_b + l < _ne1) {
                 load_b_to_shmem(pos_b, loadr_b, loadc_b + l, ic, _ne1, block, end_k);

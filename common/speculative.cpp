@@ -218,7 +218,7 @@ struct common_speculative_impl {
     virtual bool get_state(llama_seq_id /*seq_id*/, std::vector<uint8_t> & /*data*/) const { return false; }
     virtual void set_state(llama_seq_id /*seq_id*/, const std::vector<uint8_t> & /*data*/) {}
 
-    // (optional) multi-branch tree drafting and non-contiguous winning-path catch-up (MTP)
+    // (optional) multi-branch tree drafting and non-contiguous winning-path catch-up (MTP / DFlash2)
     virtual bool draft_tree(
             llama_seq_id /*seq_id*/,
             llama_pos /*pos0*/,
@@ -228,7 +228,8 @@ struct common_speculative_impl {
             int32_t /*max_width*/,
             float /*branch_p*/,
             float /*p_min*/,
-            common_speculative_tree & /*out*/) { return false; }
+            common_speculative_tree & /*out*/,
+            float /*temp*/ = 0.0f) { return false; }
     virtual bool process_tree_rows(
             llama_seq_id /*seq_id*/,
             llama_pos /*pos0*/,
@@ -1940,7 +1941,8 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
             int32_t /*max_width*/,
             float   /*branch_p*/,
             float   /*p_min*/,
-            common_speculative_tree & out) override {
+            common_speculative_tree & out,
+            float   temp = 0.0f) override {
         out.tokens.clear();
         out.parents.clear();
         out.depths.clear();
@@ -1990,7 +1992,10 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
         // Rewind draft noise-block KV immediately so ctx_dft stays clean at pos0
         llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, pos0, -1);
 
-        // Calibrated best-first tree search over the DFlash2 [S, K, K] selector lattice
+        // Calibrated best-first tree search over the DFlash2 [S, K, K] selector lattice.
+        // At greedy (temp <= 0), tau_rank calibrates draft-vs-target logit error.
+        // Under stochastic sampling (temp > 0), independent Gumbel noise combines in quadrature:
+        // tau_eff = sqrt(tau_rank^2 + (scale * temp)^2), widening shallow branches to match target draws.
         static const float tau_rank = [] {
             const char * val = std::getenv("BMOE_DFLASH2_TAU_RANK");
             if (!val || !val[0]) return 1.5f;
@@ -1999,6 +2004,17 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
             if (end == val || *end != '\0' || parsed <= 0.05f || parsed > 20.0f) return 1.5f;
             return parsed;
         }();
+        static const float tau_temp_scale = [] {
+            const char * val = std::getenv("BMOE_DFLASH2_TAU_TEMP_SCALE");
+            if (!val || !val[0]) return 0.0f;
+            char * end = nullptr;
+            const float parsed = std::strtof(val, &end);
+            if (end == val || *end != '\0' || parsed < 0.0f || parsed > 10.0f) return 0.0f;
+            return parsed;
+        }();
+        const float tau_eff = (temp > 0.0f && std::isfinite(temp) && tau_temp_scale > 0.0f)
+            ? std::sqrt(tau_rank * tau_rank + (tau_temp_scale * temp) * (tau_temp_scale * temp))
+            : tau_rank;
 
         struct raw_node_t {
             llama_token tok;
@@ -2043,7 +2059,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
 
             float sm = 0.0f;
             for (int32_t k = 0; k < top_k; ++k) {
-                p_rank[(size_t) k] = std::exp((sc[k] - mx) / tau_rank);
+                p_rank[(size_t) k] = std::exp((sc[k] - mx) / tau_eff);
                 sm += p_rank[(size_t) k];
             }
             if (sm <= 0.0f) {
@@ -3063,7 +3079,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             int32_t max_width,
             float   branch_p,
             float   p_min,
-            common_speculative_tree & out) override {
+            common_speculative_tree & out,
+            float   /*temp*/ = 0.0f) override {
         out.tokens.clear();
         out.parents.clear();
         out.depths.clear();
@@ -4689,7 +4706,8 @@ bool common_speculative_draft_tree(
         if (impl->type == COMMON_SPECULATIVE_TYPE_DRAFT_MTP ||
             impl->type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2) {
             common_time_meas tm(impl->t_draft_us, !impl->gen_perf);
-            const bool ok = impl->draft_tree(seq_id, pos0, id_last, max_nodes, max_depth, max_width, branch_p, p_min, out);
+            const float temp = spec->dparams[seq_id].temp;
+            const bool ok = impl->draft_tree(seq_id, pos0, id_last, max_nodes, max_depth, max_width, branch_p, p_min, out, temp);
             if (ok) {
                 spec->impl_last[seq_id] = impl.get();
                 impl->n_call_draft++;
